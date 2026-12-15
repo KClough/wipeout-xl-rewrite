@@ -26,7 +26,7 @@
 #include "psyq.h"
 #include "../region.h"
 
-uint16_t psxVram[VRAM_HEIGHT][VRAM_WIDTH];
+uint16_t psxVram[VRAM_HEIGHT][VRAM_STRIDE] __attribute__((aligned(32)));
 uint16_t psxVramHigh[VRAM_HEIGHT][VRAM_WIDTH];
 
 /* ---- link numbers ---- */

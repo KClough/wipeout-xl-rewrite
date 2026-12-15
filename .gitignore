@@ -10,3 +10,8 @@ platform/android/app/build/
 platform/android/.gradle/
 platform/android/local.properties
 .claude/
+
+# Nintendo 3DS build (Makefile.3ds)
+/wipeoutxl.3dsx
+/wipeoutxl.elf
+/wipeoutxl.smdh

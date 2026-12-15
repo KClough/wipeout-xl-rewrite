@@ -954,6 +954,7 @@ static uint32_t BindingSlot(const void *address)
 
 void GteBindPrecise(const void *address, uint32_t handle)
 {
+    if (!gtePrecision) { return; } /* 3DS: no precise vertices (the console's integer positions) */
     uint32_t slot = BindingSlot(address), probe;
 
     for (probe = 0; probe < 64; probe++) {
@@ -1016,6 +1017,7 @@ static int32_t BoundRecord(const void *address, uint32_t xy)
 
 uint32_t GteBoundHandle(const void *address, uint32_t xy)
 {
+    if (!gtePrecision) { return 0; } /* 3DS: no precise vertices (the console's integer positions) */
     int32_t record = BoundRecord(address, xy);
 
     return record >= 0 ? (uint32_t)(record + 1) | (preciseFrame << HANDLE_INDEX_BITS) : 0;
@@ -1028,6 +1030,7 @@ uint32_t GtePreciseHandle(int reg)
 
 int GtePreciseOf(uint32_t handle, GtePrecise *out)
 {
+    if (!gtePrecision) { return 0; } /* 3DS: no precise vertices (the console's integer positions) */
     int32_t record = HandleRecord(handle);
 
     if (record < 0) {
@@ -1235,6 +1238,7 @@ static int32_t LowerMedian(const int32_t *v, int count)
 
 unsigned GteResolvePrecise(const uint32_t *xy, const void *const *addresses, int count, GtePrecise *out)
 {
+    if (!gtePrecision) { resolvedBound = 0; return 0; } /* 3DS: no precise vertices (the console's integer positions) */
     uintptr_t hash;
     struct ResolveCache *entry;
     int hit;
@@ -1287,6 +1291,7 @@ unsigned GteResolvePrecise(const uint32_t *xy, const void *const *addresses, int
 
 uint32_t GteRecordProjection(uint32_t sxy, float x, float y, float z, float fade)
 {
+    if (!gtePrecision) { return 0; } /* 3DS: no precise vertices (the console's integer positions) */
     uint32_t handle = RecordPrecise(sxy, x, y, z);
 
     if (handle) {
@@ -1400,7 +1405,13 @@ static void Rtp(int v, int last, int sf)
             float px = (float)(c[OFX] / 65536.0 + x * h / z);
             float py = (float)(c[OFY] / 65536.0 + y * h / z);
             if (px > -1024.0f && px < 1024.0f && py > -1024.0f && py < 1024.0f) {
+#ifdef __3DS__
+                /* (the 3DS draws at the console's resolution: no hairlines between near-duplicate corners to close, and
+                   the nine hash lookups per vertex were most of the precise vertices' cost, which stereo pays) */
+                int32_t same = -1;
+#else
                 int32_t same = SameCorner((uint32_t)gte.data[SXY2], px, py, (float)z, pendingKey[v]);
+#endif
 
                 sxyHandle[2] = RecordPrecise((uint32_t)gte.data[SXY2], px, py, (float)z);
                 if (sxyHandle[2] && same >= 0) {

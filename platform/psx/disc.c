@@ -51,7 +51,13 @@ EM_JS(int, WebDiscRequest, (int file, size_t offset, size_t count), {
     return 1;
 });
 #else
+#ifndef __3DS__
 #include <sys/mman.h>
+#else
+#include <3ds/synchronization.h>
+#include <3ds/svc.h>
+#include <3ds/os.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -208,9 +214,57 @@ damaged:
     return false;
 }
 
+#ifdef __3DS__
+/* The 3DS cannot map a disc image (hundreds of MB): the file stays open, data holds only its first bytes (what the
+   cue sheet's checks look at), and sectors are read when asked for (disc_read). */
+#define DISC_HEAD_BYTES 64
+static LightLock disc_lock;
+static bool disc_lock_ready;
+
+static bool disc_read(const DiscFile *f, size_t at, void *out, size_t length)
+{
+    bool ok;
+    if (!disc_lock_ready) {
+        LightLock_Init(&disc_lock);
+        disc_lock_ready = true;
+    }
+    extern double n3dsTimeDisc;
+    double t0 = (double)svcGetSystemTick() / SYSCLOCK_ARM11;
+    LightLock_Lock(&disc_lock);
+    ok = fseek((FILE *)f->handle, (long)at, SEEK_SET) == 0 && fread(out, 1, length, (FILE *)f->handle) == length;
+    LightLock_Unlock(&disc_lock);
+    n3dsTimeDisc += (double)svcGetSystemTick() / SYSCLOCK_ARM11 - t0;
+    return ok;
+}
+#endif
+
 static bool map_file(DiscFile *f, const char *path)
 {
-#ifdef _WIN32
+#ifdef __3DS__
+    FILE *file = fopen(path, "rb");
+    uint8_t *head;
+    long size;
+
+    if (!file) {
+        return false;
+    }
+    setvbuf(file, NULL, _IOFBF, 64 * 1024);
+    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {
+        fclose(file);
+        return false;
+    }
+    head = calloc(1, DISC_HEAD_BYTES);
+    f->handle = file;
+    f->size = (size_t)size;
+    if (!head || !disc_read(f, 0, head, f->size < DISC_HEAD_BYTES ? f->size : DISC_HEAD_BYTES)) {
+        free(head);
+        fclose(file);
+        f->handle = NULL;
+        return false;
+    }
+    f->data = head;
+    return true;
+#elif defined(_WIN32)
     HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, NULL);
     LARGE_INTEGER size;
@@ -260,7 +314,11 @@ static void unmap_file(DiscFile *f)
     if (!f->data) {
         return;
     }
-#ifdef _WIN32
+#ifdef __3DS__
+    fclose((FILE *)f->handle);
+    f->handle = NULL;
+    free((void *)f->data);
+#elif defined(_WIN32)
     UnmapViewOfFile(f->data);
 #elif defined(__EMSCRIPTEN__)
     /* the page's memory, for as long as the page is open */
@@ -455,12 +513,23 @@ static Disc *open_bare(const char *path, char *error, int errorSize)
         return NULL;
     }
     disc->fileCount = 1;
+#ifdef __3DS__
+    static uint8_t probe[2][DISC_RAW_SECTOR];
+    {
+        if (f->size > 17 * (size_t)DISC_RAW_SECTOR) disc_read(f, 16 * (size_t)DISC_RAW_SECTOR, probe[0], DISC_RAW_SECTOR);
+        if (f->size > 17 * 2048) disc_read(f, 16 * 2048, probe[1], 2048);
+        raw = probe[0];
+    }
+#define DISC_COOKED_PROBE probe[1]
+#else
     raw = f->data + 16 * (size_t)DISC_RAW_SECTOR;
+#define DISC_COOKED_PROBE (f->data + 16 * 2048)
+#endif
     if (f->size > 17 * (size_t)DISC_RAW_SECTOR && !memcmp(raw, raw_sync, sizeof(raw_sync)) &&
         (raw[15] == 1 || raw[15] == 2) && iso_volume(raw + (raw[15] == 2 ? 24 : 16))) {
         stride = DISC_RAW_SECTOR;
         mode = raw[15];
-    } else if (f->size > 17 * 2048 && iso_volume(f->data + 16 * 2048)) {
+    } else if (f->size > 17 * 2048 && iso_volume(DISC_COOKED_PROBE)) {
         stride = 2048;
     } else {
         fail(error, errorSize, "%s is not a data track (it has no ISO 9660 volume)", path);
@@ -952,7 +1021,21 @@ const uint8_t *DiscRawSector(const Disc *disc, int32_t lba)
                     return webAudio;
                 }
 #endif
+#ifdef __3DS__
+                static THREAD_LOCAL uint8_t ring[4][DISC_RAW_SECTOR];
+                static THREAD_LOCAL int ringNext;
+                uint8_t *data = ring[ringNext++ & 3];
+
+                if (f->tail && sector == f->sectors - 1) {
+                    return f->tail;
+                }
+                if (!disc_read(f, f->offset + (size_t)sector * (size_t)f->stride, data,
+                               f->cooked ? 2048 : DISC_RAW_SECTOR)) {
+                    return NULL;
+                }
+#else
                 const uint8_t *data = f->data + f->offset + (size_t)sector * (size_t)f->stride;
+#endif
 
                 if (f->tail && sector == f->sectors - 1) {
                     return f->tail;
@@ -996,7 +1079,7 @@ const uint8_t *DiscPollAudioSector(const Disc *disc, int32_t lba, bool *pending)
 
 void DiscPrefetch(const Disc *disc, int32_t lba, int sectors)
 {
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) /* a mapped file (the web's is in memory already) */
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(__3DS__) /* a mapped file (the web's is in memory already) */
     int i;
 
     for (i = disc->fileCount - 1; i >= 0; i--) {

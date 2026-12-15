@@ -158,6 +158,11 @@ static void Field(void)
        so GPU load reduces displayed frames rather than slowing the simulation clock. The slave
        is paced by its master, and deterministic captures must still include every field. */
     if (!startTicks || portConfig.fixedStep || PortLinkRole() == LINK_SLAVE ||
+#ifdef __3DS__
+        /* 3DS: the software GPU has drawn the field already (DrawOTag); skipping the picture saves only its copy to
+           the screen, and a game a little short of 60 fields fell behind for good and showed ~2 pictures a second */
+        1 ||
+#endif
         SDL_GetTicksNS() <= startTicks + (uint64_t)((fields - paceField + 0.5) * FIELD_SECONDS * 1e9)) {
         uint64_t began = SDL_GetTicksNS();
         int shown = PortShownFrames();

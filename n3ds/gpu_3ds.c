@@ -1,0 +1,1026 @@
+/* WipEout XL rewrite, Nintendo 3DS: the PlayStation's GPU (platform/psx/gpu.h) on the 3DS's GPU (citro3d).
+
+   What the game does with video memory decides the design (measured with the software renderer, 2026-12-14): it
+   draws its pictures into two buffers (320x240 at 0,0 and 0,256) and never reads back or textures from what it drew
+   there; textures, palettes and the rare loading-screen pictures are written by the CPU (LoadImage), and fills
+   clear areas.
+
+   - Each picture buffer is a render target the size and orientation of the top screen; the console's 320 columns go
+     in the middle of its 400. Presenting a buffer is citro3d's display transfer of its target to the screen.
+   - Textures are the console's pages decoded through their palettes on the CPU into 256x256 RGBA5551 textures (the
+     texture window baked in), cached by page, palette, depth, window and variant, dropped when the CPU writes video
+     memory under them. Texel alpha: 0 for the transparent 0x0000. A semi-transparent textured primitive is drawn in
+     two passes, its opaque texels (variant 1) and then its semi-transparent ones (variant 2) with the blend.
+   - Fills write psxVram too (the CPU's copy, which textures come from) and clear the target where they cover it.
+     Pictures the CPU writes into a buffer go to the target through a staging texture.
+   - The frame's draws are recorded and replayed at the present inside one citro3d frame (as the WipEout 1 port does;
+     stereo is a second replay with each vertex shifted by its depth, and the replay can move to another core).
+   - Anything else (a drawing area that is not a buffer) is drawn by the software renderer into psxVram (gpu_soft.h),
+     as is everything when sdmc:/3ds/wipeoutxl/softgpu exists (to compare). */
+#include <citro3d.h>
+
+/* the software renderer, its gpu.h functions under other names */
+#define GpuInit SoftInit
+#define GpuVramChanged SoftVramChanged
+#define GpuSetDrawArea SoftSetDrawArea
+#define GpuTriangles SoftTriangles
+#define GpuLine SoftLine
+#define GpuClearArea SoftClearArea
+#define GpuFill SoftFill
+#define GpuReadBack SoftReadBack
+#define GpuWriteFramebuffer SoftWriteFramebuffer
+#define GpuMoveFramebuffer SoftMoveFramebuffer
+#define GpuInterpolating SoftInterpolating
+#define GpuDisplayShake SoftDisplayShake
+#define GpuPresent SoftPresent
+#include "gpu_soft.h"
+#undef GpuInit
+#undef GpuVramChanged
+#undef GpuSetDrawArea
+#undef GpuTriangles
+#undef GpuLine
+#undef GpuClearArea
+#undef GpuFill
+#undef GpuReadBack
+#undef GpuWriteFramebuffer
+#undef GpuMoveFramebuffer
+#undef GpuInterpolating
+#undef GpuDisplayShake
+#undef GpuPresent
+
+#include "gpu_shbin.h"
+
+#define DISPLAY_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+#define VERTS_MAX (3 * 24000)   /* a frame's */
+#define CMDS_MAX 8192
+/* cached texture blocks by size (16 << class): 7.3 MB of linear memory */
+#define CLASSES 5
+static int classCount[CLASSES] = {1024, 1024, 512, 96, 32};
+#define BLOCKS_MAX (1024 + 1024 + 512 + 96 + 32)
+#define HASH_SIZE 2048
+#define STAGING_MAX 4
+#define BUFFERS_MAX 4
+#define LEFT ((SCREEN_W - 320) / 2)
+
+typedef struct {
+    float x, y, z;
+    float s, t;
+    uint8_t r, g, b, a;
+} HwVertex;
+
+typedef struct {
+    uint64_t key;      /* 0: free */
+    uint32_t used;     /* the last frame that drew with it */
+    int16_t next;      /* the hash chain */
+    uint8_t cls;
+    C3D_Tex tex;
+} Block;
+
+enum { KIND_FLAT, KIND_TEXTURED, KIND_RAW, KIND_UPLOAD };
+
+/* a draw of the frame being recorded: vertices [first, first + count) */
+typedef struct {
+    uint8_t buffer, kind, semi;   /* semi: -1 (255) opaque, 0-3 the console's modes */
+    uint8_t twoPass;              /* textured semi: opaque texels then the blended ones */
+    C3D_Tex *tex, *tex2;          /* (twoPass: tex the opaque texels', tex2 the semi-transparent ones') */
+    int16_t sx0, sy0, sx1, sy1;   /* scissor, screen pixels (landscape) */
+    uint32_t first, count;
+} Cmd;
+
+typedef struct {
+    int x, y, w, h;               /* the area of video memory */
+    C3D_RenderTarget *target[2];  /* left eye, right eye (made and used on the render thread) */
+    int cleared[2];
+} Buffer;
+
+static int soft;                  /* everything in software */
+static DVLB_s *shaderDvlb;
+static shaderProgram_s shader;
+static int uProjection;
+static C3D_AttrInfo attrInfo;
+static C3D_Mtx projection;
+/* Frames in flight: the one being recorded, the one the render thread replays, the one the GPU draws. */
+#define SLOTS 3
+static HwVertex *vbos[SLOTS];
+static Cmd cmdStore[SLOTS][CMDS_MAX];
+static int slot;                  /* being recorded */
+static HwVertex *vbo;             /* ... its vertices */
+static Cmd *cmds;                 /* ... and draws */
+static uint32_t vertsLen;
+static int cmdsLen;
+
+/* what the render thread is handed */
+typedef struct {
+    const Cmd *cmds;
+    int cmdsLen;
+    HwVertex *vbo;
+    int buffers;                  /* buffers in use (their targets are made on the render thread) */
+    int shown;
+    float eye;                    /* stereo: pixels of shift at factor 1 (0: 2D) */
+} Frame;
+static Frame posted;
+static Thread renderThread;
+static LightEvent renderWork, renderDone;
+static volatile int renderBusy, renderQuit;
+double n3dsTimeRender;            /* seconds the render thread spent (the profile) */
+
+/* Stereo: a vertex's factor is 1 - STEREO_PLANE / depth (0 at the screen's plane, the HUD's); the slider gives up to
+   STEREO_PIXELS of shift each side at factor 1. */
+#define STEREO_PIXELS 10.0f
+static float stereoPlane = 1000.0f;   /* (the ship's depth, about: it sits on the screen; /3ds/wipeoutxl/stereo_plane.txt overrides) */
+extern int gtePrecision;
+static Block blocks[BLOCKS_MAX];
+static int classFirst[CLASSES], classHand[CLASSES];
+static int16_t hashHead[HASH_SIZE];
+static C3D_Tex staging[STAGING_MAX];
+static uint32_t stagingUsed[STAGING_MAX];
+static Buffer buffers[BUFFERS_MAX];
+static int buffersLen;
+static uint32_t frame = 4;        /* pictures presented (from 4: a block's "used" 0 is long ago) */
+static int lastShown = -1;
+
+/* the drawing area: a buffer (and the clip within it), or -1 (software) */
+static int areaBuffer = -1;
+static int areaX0, areaY0, areaX1, areaY1;
+static int hwInterpolating;
+
+static inline uint16_t To5551(uint16_t c, int alpha)
+{
+    return (uint16_t)((c & 31) << 11 | ((c >> 5) & 31) << 6 | ((c >> 10) & 31) << 1 | (alpha ? 1 : 0));
+}
+
+/* Texture blocks ----------------------------------------------------------------------------------------------- */
+
+/* A block: a square of a page's texels (size 16-256, from a 16-texel boundary), decoded through the palette, the texture
+   window baked in. variant: 0 all texels but 0x0000, 1 those without the semi-transparency bit, 2 those with it. */
+static uint64_t BlockKey(const GpuDrawState *s, int variant, int cls, int bu, int bv)
+{
+    uint64_t key = 1;
+    key |= (uint64_t)(s->depth & 3) << 1;
+    key |= (uint64_t)((s->pageX >> 6) & 15) << 3;
+    key |= (uint64_t)((s->pageY >> 8) & 1) << 7;
+    if (s->depth < 2) {
+        key |= (uint64_t)((s->clutX >> 4) & 63) << 8;
+        key |= (uint64_t)(s->clutY & 511) << 14;
+    }
+    key |= (uint64_t)(s->windowMaskX & 31) << 23 | (uint64_t)(s->windowMaskY & 31) << 28;
+    key |= (uint64_t)(s->windowOffsetX & 31) << 33 | (uint64_t)(s->windowOffsetY & 31) << 38;
+    key |= (uint64_t)variant << 43;
+    key |= (uint64_t)cls << 45;
+    key |= (uint64_t)((bu >> 4) & 15) << 48 | (uint64_t)((bv >> 4) & 15) << 52;
+    return key;
+}
+
+static inline uint32_t HashOf(uint64_t key)
+{
+    key ^= key >> 31;
+    key *= 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(key >> 40) & (HASH_SIZE - 1);
+}
+
+static void Unhash(int id)
+{
+    int16_t *link = &hashHead[HashOf(blocks[id].key)];
+    while (*link >= 0) {
+        if (*link == id) {
+            *link = blocks[id].next;
+            return;
+        }
+        link = &blocks[*link].next;
+    }
+}
+
+static void Decode(Block *e, const GpuDrawState *s, int variant, int bu, int bv)
+{
+    uint16_t *out = e->tex.data;
+    int size = 16 << e->cls;
+    unsigned mU = (unsigned)s->windowMaskX * 8, mV = (unsigned)s->windowMaskY * 8;
+    unsigned oU = (unsigned)s->windowOffsetX * 8 & mU, oV = (unsigned)s->windowOffsetY * 8 & mV;
+    const uint16_t *clut;
+    {
+        int cx = s->clutX & (VRAM_WIDTH - 1), n = s->depth == 0 ? 16 : 256;
+        if (cx + n > VRAM_WIDTH) {
+            cx = VRAM_WIDTH - n;
+        }
+        clut = &psxVram[s->clutY & (VRAM_HEIGHT - 1)][cx];
+    }
+    for (int y = 0; y < size; y++) {
+        unsigned v = (unsigned)(bv + y) & 255, vv = (v & ~mV) | oV;
+        const uint16_t *row = psxVram[(s->pageY + vv) & (VRAM_HEIGHT - 1)];
+        uint32_t yb = (uint32_t)(size - 1 - y);   /* (rows from the bottom) */
+        uint32_t ty = ((yb >> 3) * (uint32_t)(size >> 3) << 6) | ((yb & 1) << 1) | ((yb & 2) << 2) | ((yb & 4) << 3);
+        for (int x = 0; x < size; x++) {
+            unsigned u = (unsigned)(bu + x) & 255, uu = (u & ~mU) | oU;
+            uint32_t m = (uint32_t)x & 7;
+            uint32_t tx = (((uint32_t)x >> 3) << 6) | (m & 1) | ((m & 2) << 1) | ((m & 4) << 2);
+            uint16_t c;
+            if (s->depth == 0) {
+                c = clut[(row[(s->pageX + (uu >> 2)) & (VRAM_WIDTH - 1)] >> ((uu & 3) * 4)) & 15];
+            } else if (s->depth == 1) {
+                c = clut[(row[(s->pageX + (uu >> 1)) & (VRAM_WIDTH - 1)] >> ((uu & 1) * 8)) & 255];
+            } else {
+                c = row[(s->pageX + uu) & (VRAM_WIDTH - 1)];
+            }
+            int a = c != 0 && (variant == 0 || (variant == 1 ? !(c & 0x8000) : (c & 0x8000)));
+            out[ty + tx] = To5551(c, a);
+        }
+    }
+    C3D_TexFlush(&e->tex);
+}
+
+unsigned n3dsDecodes[CLASSES], n3dsChosen[CLASSES];   /* blocks decoded, and blocks drawn with, by size (the profile) */
+static C3D_Tex *BlockFor(const GpuDrawState *s, int variant, int cls, int bu, int bv)
+{
+    uint64_t key = BlockKey(s, variant, cls, bu, bv);
+    uint32_t h = HashOf(key);
+
+    for (int id = hashHead[h]; id >= 0; id = blocks[id].next) {
+        if (blocks[id].key == key) {
+            blocks[id].used = frame;
+            return &blocks[id].tex;
+        }
+    }
+    /* the class's next block not drawn with in the last two frames (round the class) */
+    int first = classFirst[cls], n = classCount[cls], id = -1;
+    for (int k = 0; k < n; k++) {
+        int i = first + (classHand[cls] + k) % n;
+        if (blocks[i].used + 3 <= frame) {
+            id = i;
+            classHand[cls] = (classHand[cls] + k + 1) % n;
+            break;
+        }
+    }
+    if (id < 0) {
+        static int warned;
+        if (!warned++) N3dsTrace("gpu: texture blocks of %d full", 16 << cls);
+        return NULL;
+    }
+    Block *e = &blocks[id];
+    if (e->key) {
+        Unhash(id);
+    }
+    e->key = key;
+    e->used = frame;
+    e->next = hashHead[h];
+    hashHead[h] = (int16_t)id;
+    Decode(e, s, variant, bu, bv);
+    n3dsDecodes[cls]++;
+    return &e->tex;
+}
+
+/* the CPU wrote video memory: blocks of pages and palettes under it are dropped (kept from reuse until the GPU is past
+   them) */
+static void Invalidate(int x, int y, int w, int h)
+{
+    for (int i = 0; i < BLOCKS_MAX; i++) {
+        Block *p = &blocks[i];
+        if (!p->key) {
+            continue;
+        }
+        int depth = (int)(p->key >> 1) & 3;
+        int px = (int)((p->key >> 3) & 15) << 6, py = (int)((p->key >> 7) & 1) << 8;
+        int pw = depth == 0 ? 64 : depth == 1 ? 128 : 256, ph = 256;
+        if (!((p->key >> 23) & 0xFFFFF)) {
+            /* no texture window: only the block's own texels (an animated texture written each frame beside it on
+               the page left the page's big blocks decoded again every picture) */
+            int shift = 2 - depth, size = 16 << ((p->key >> 45) & 7);
+            int bu = (int)((p->key >> 48) & 15) << 4, bv = (int)((p->key >> 52) & 15) << 4;
+            px += bu >> shift;
+            pw = size >> shift;
+            py += bv;
+            ph = size;
+        }
+        int hit = x < px + pw && x + w > px && y < py + ph && y + h > py;
+        if (!hit && depth < 2) {
+            int cx = (int)((p->key >> 8) & 63) << 4, cy = (int)((p->key >> 14) & 511);
+            int cw = depth == 0 ? 16 : 256;
+            hit = x < cx + cw && x + w > cx && y <= cy && y + h > cy;
+        }
+        if (hit) {
+            Unhash(i);
+            p->key = 0;   /* (p->used keeps it from reuse until the GPU is past it) */
+        }
+    }
+}
+
+/* The block a primitive's texels are in, and its texture coordinates' origin and size */
+static int BlockOf(const GpuVertex *v, int count, int *bu, int *bv)
+{
+    float u0 = v[0].u, u1 = v[0].u, v0 = v[0].v, v1 = v[0].v;
+    for (int i = 1; i < count; i++) {
+        u0 = v[i].u < u0 ? v[i].u : u0, u1 = v[i].u > u1 ? v[i].u : u1;
+        v0 = v[i].v < v0 ? v[i].v : v0, v1 = v[i].v > v1 ? v[i].v : v1;
+    }
+    int iu0 = (int)floorf(u0), iu1 = (int)ceilf(u1) - 1, iv0 = (int)floorf(v0), iv1 = (int)ceilf(v1) - 1;
+    if (iu1 < iu0) iu1 = iu0;
+    if (iv1 < iv0) iv1 = iv0;
+    if (iu0 >= 0 && iv0 >= 0 && iu1 < 256 && iv1 < 256) {
+        /* the smallest size that holds it, from the 16-texel boundary at or before it (not aligned to its size: one
+           across 128 took the whole page), moved back to stay inside the page */
+        int span = (iu1 - (iu0 & ~15) > iv1 - (iv0 & ~15) ? iu1 - (iu0 & ~15) : iv1 - (iv0 & ~15)) + 1;
+        for (int cls = 0; cls < CLASSES; cls++) {
+            int size = 16 << cls;
+            if (span <= size) {
+                int au = iu0 & ~15, av = iv0 & ~15;
+                *bu = au + size > 256 ? 256 - size : au;
+                *bv = av + size > 256 ? 256 - size : av;
+                n3dsChosen[cls]++;
+                return cls;
+            }
+        }
+    }
+    n3dsChosen[CLASSES - 1]++;
+    *bu = 0, *bv = 0;   /* (beyond the page: wraps, the whole page repeated) */
+    return CLASSES - 1;
+}
+
+/* Buffers ------------------------------------------------------------------------------------------------------ */
+
+/* the buffer the rectangle starts in */
+static int BufferAt(int x, int y, int w, int h)
+{
+    (void)w;
+    (void)h;
+    for (int i = 0; i < buffersLen; i++) {
+        Buffer *b = &buffers[i];
+        if (x >= b->x && y >= b->y && x < b->x + b->w && y < b->y + b->h) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int BufferNew(int x, int y, int w, int h)
+{
+    if (buffersLen == BUFFERS_MAX) {
+        return -1;
+    }
+    Buffer *b = &buffers[buffersLen];
+    b->x = x, b->y = y, b->w = w > 320 ? 320 : w, b->h = h > 240 ? 240 : h;
+    b->target[0] = b->target[1] = NULL;
+    b->cleared[0] = b->cleared[1] = 0;
+    N3dsTrace("gpu: buffer %d at %d,%d %dx%d", buffersLen, x, y, b->w, b->h);
+    return buffersLen++;
+}
+
+/* the overlap of a rectangle of video memory with a buffer, in screen pixels; 0 if none */
+static int ScreenRect(int buffer, int x, int y, int w, int h, int r[4])
+{
+    const Buffer *b = &buffers[buffer];
+    int x0 = x > b->x ? x : b->x, y0 = y > b->y ? y : b->y;
+    int x1 = x + w < b->x + b->w ? x + w : b->x + b->w, y1 = y + h < b->y + b->h ? y + h : b->y + b->h;
+    if (x0 >= x1 || y0 >= y1) {
+        return 0;
+    }
+    r[0] = LEFT + x0 - b->x, r[1] = y0 - b->y, r[2] = LEFT + x1 - b->x, r[3] = y1 - b->y;
+    return 1;
+}
+
+/* Recording ---------------------------------------------------------------------------------------------------- */
+
+static Cmd *NewCmd(int buffer, int kind, int semi, const int scissor[4], uint32_t verts)
+{
+    if (cmdsLen == CMDS_MAX || vertsLen + verts > VERTS_MAX) {
+        static int warned;
+        if (!warned++) N3dsTrace("gpu: frame full (%d draws, %lu vertices)", cmdsLen, (unsigned long)vertsLen);
+        return NULL;
+    }
+    Cmd *c = &cmds[cmdsLen];
+    /* a draw like the last one, straight after it, joins it */
+    if (cmdsLen > 0) {
+        Cmd *l = &cmds[cmdsLen - 1];
+        if (l->buffer == buffer && l->kind == kind && l->semi == (uint8_t)semi && l->first + l->count == vertsLen &&
+            l->sx0 == scissor[0] && l->sy0 == scissor[1] && l->sx1 == scissor[2] && l->sy1 == scissor[3] &&
+            kind != KIND_UPLOAD) {
+            return l;   /* (the caller checks the textures) */
+        }
+    }
+    memset(c, 0, sizeof(*c));
+    c->buffer = (uint8_t)buffer, c->kind = (uint8_t)kind, c->semi = (uint8_t)semi;
+    c->sx0 = (int16_t)scissor[0], c->sy0 = (int16_t)scissor[1], c->sx1 = (int16_t)scissor[2], c->sy1 = (int16_t)scissor[3];
+    c->first = vertsLen;
+    cmdsLen++;
+    return c;
+}
+
+static Cmd *Begin(int buffer, int kind, int semi, int twoPass, C3D_Tex *tex, C3D_Tex *tex2, const int scissor[4],
+                  uint32_t verts)
+{
+    Cmd *c = NewCmd(buffer, kind, semi, scissor, verts);
+    if (!c) {
+        return NULL;
+    }
+    if (c->count && (c->tex != tex || c->tex2 != tex2 || c->twoPass != twoPass)) {
+        /* (same kind, other texture: a draw of its own) */
+        if (cmdsLen == CMDS_MAX) {
+            return NULL;
+        }
+        Cmd *n = &cmds[cmdsLen++];
+        *n = *c;
+        n->first = vertsLen;
+        n->count = 0;
+        c = n;
+    }
+    c->tex = tex, c->tex2 = tex2, c->twoPass = (uint8_t)twoPass;
+    return c;
+}
+
+static inline void Put(const Buffer *b, const GpuVertex *v, float s, float t)
+{
+    HwVertex *o = &vbo[vertsLen++];
+    o->x = (float)LEFT + v->x - (float)b->x;
+    o->y = v->y - (float)b->y;
+    if (v->w > 0.0f) {
+        float f = 1.0f - stereoPlane / v->w;
+        o->z = f < 0.0f ? 0.0f : f;   /* (nothing in front of the screen: the ship and what is nearer on it) */
+    } else {
+        o->z = 0.0f;   /* no depth (the HUD, pictures, fills): on the screen's plane */
+    }
+    o->s = s, o->t = t;
+    o->r = v->r, o->g = v->g, o->b = v->b, o->a = 255;
+}
+
+static void ClearBuffer(int buffer, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t bl)
+{
+    int rect[4];
+    if (!ScreenRect(buffer, x, y, w, h, rect)) {
+        return;
+    }
+    Cmd *c = Begin(buffer, KIND_FLAT, 255, 0, NULL, NULL, rect, 6);
+    if (!c) {
+        return;
+    }
+    const Buffer *b = &buffers[buffer];
+    GpuVertex q[4];
+    float xs[2] = {(float)(rect[0] - LEFT + b->x), (float)(rect[2] - LEFT + b->x)};
+    float ys[2] = {(float)(rect[1] + b->y), (float)(rect[3] + b->y)};
+    memset(q, 0, sizeof(q));
+    for (int i = 0; i < 4; i++) {
+        q[i].x = xs[i & 1], q[i].y = ys[i >> 1];
+        q[i].r = r, q[i].g = g, q[i].b = bl;
+    }
+    Put(b, &q[0], 0, 0), Put(b, &q[1], 0, 0), Put(b, &q[2], 0, 0);
+    Put(b, &q[1], 0, 0), Put(b, &q[3], 0, 0), Put(b, &q[2], 0, 0);
+    c->count += 6;
+}
+
+/* pixels the CPU wrote into a buffer's area of video memory, to its target */
+static void Upload(int buffer, int x, int y, int w, int h)
+{
+    int rect[4];
+    if (!ScreenRect(buffer, x, y, w, h, rect)) {
+        return;
+    }
+    const Buffer *b = &buffers[buffer];
+    int x0 = rect[0] - LEFT + b->x, y0 = rect[1] + b->y, rw = rect[2] - rect[0], rh = rect[3] - rect[1];
+    int slot = -1;
+    for (int i = 0; i < STAGING_MAX; i++) {
+        if (stagingUsed[i] + 3 <= frame) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        static int warned;
+        if (!warned++) N3dsTrace("gpu: out of staging textures");
+        return;
+    }
+    stagingUsed[slot] = frame;
+    /* 512x256: rows from the bottom, 64 tiles across */
+    uint16_t *out = staging[slot].data;
+    for (int j = 0; j < rh; j++) {
+        uint32_t yb = 255 - (uint32_t)j;
+        uint32_t ty = ((yb >> 3) * 64 << 6) | ((yb & 1) << 1) | ((yb & 2) << 2) | ((yb & 4) << 3);
+        const uint16_t *row = psxVram[(y0 + j) & (VRAM_HEIGHT - 1)];
+        for (int i = 0; i < rw; i++) {
+            uint32_t m = (uint32_t)i & 7;
+            uint32_t tx = (((uint32_t)i >> 3) << 6) | (m & 1) | ((m & 2) << 1) | ((m & 4) << 2);
+            out[ty + tx] = To5551(row[(x0 + i) & (VRAM_WIDTH - 1)], 1);
+        }
+    }
+    C3D_TexFlush(&staging[slot]);
+    Cmd *c = Begin(buffer, KIND_UPLOAD, 255, 0, &staging[slot], NULL, rect, 6);
+    if (!c) {
+        return;
+    }
+    GpuVertex q[4];
+    memset(q, 0, sizeof(q));
+    float ss[2] = {0.0f, (float)rw / 512.0f}, ts[2] = {0.0f, (float)rh / 256.0f};
+    for (int i = 0; i < 4; i++) {
+        q[i].x = (float)(x0 + (i & 1) * rw), q[i].y = (float)(y0 + (i >> 1) * rh);
+        q[i].r = q[i].g = q[i].b = 128;
+    }
+    Put(b, &q[0], ss[0], ts[0]), Put(b, &q[1], ss[1], ts[0]), Put(b, &q[2], ss[0], ts[1]);
+    Put(b, &q[1], ss[1], ts[0]), Put(b, &q[3], ss[1], ts[1]), Put(b, &q[2], ss[0], ts[1]);
+    c->count += 6;
+}
+
+/* Replay ------------------------------------------------------------------------------------------------------- */
+
+static void Scissor(const Cmd *c)
+{
+    /* a target is the screen's framebuffer: 240 wide, 400 high, landscape x down it from the top and y across it
+       from the right */
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, 240 - c->sy1, 400 - c->sx1, 240 - c->sy0, 400 - c->sx0);
+}
+
+static void HwBlend(int semi)
+{
+    switch (semi) {
+    case 0: /* B/2 + F/2 */
+        C3D_BlendingColor(0x80808080);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_ALPHA, GPU_ONE_MINUS_CONSTANT_ALPHA, GPU_ONE, GPU_ZERO);
+        break;
+    case 1: /* B + F */
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ZERO);
+        break;
+    case 2: /* B - F */
+        C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ZERO);
+        break;
+    case 3: /* B + F/4 */
+        C3D_BlendingColor(0x40404040);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_ALPHA, GPU_ONE, GPU_ONE, GPU_ZERO);
+        break;
+    default:
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        break;
+    }
+}
+
+static void TexEnvFor(int kind)
+{
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    if (kind == KIND_FLAT) {
+        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    } else if (kind == KIND_TEXTURED) {
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+        C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_2);   /* (colour 128 is 1.0) */
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    } else {
+        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    }
+}
+
+static int uEye;
+
+/* One frame's draws into one eye's targets (on the render thread) */
+static void ReplayEye(const Frame *f, int eye)
+{
+    int target = -1, kind = -1;
+    C3D_FVec shift = FVec4_New(eye ? f->eye : -f->eye, 0.0f, 0.0f, 0.0f);
+
+    for (int i = 0; i < f->cmdsLen; i++) {
+        const Cmd *c = &f->cmds[i];
+        if (!c->count) {
+            continue;
+        }
+        if (c->buffer != target) {
+            target = c->buffer;
+            C3D_FrameDrawOn(buffers[target].target[eye]);
+            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProjection, &projection);
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, uEye, shift.x, shift.y, shift.z, shift.w);
+        }
+        if (c->kind != kind) {
+            kind = c->kind;
+            TexEnvFor(kind);
+        }
+        Scissor(c);
+        if (c->kind == KIND_FLAT) {
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            HwBlend(c->semi == 255 ? -1 : c->semi);
+            C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
+        } else if (c->kind == KIND_UPLOAD) {
+            C3D_TexBind(0, c->tex);
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            HwBlend(-1);
+            C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
+        } else if (c->twoPass) {
+            C3D_AlphaTest(true, GPU_GREATER, 0);
+            if (c->tex) {
+                C3D_TexBind(0, c->tex);
+                HwBlend(-1);
+                C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
+            }
+            if (c->tex2) {
+                C3D_TexBind(0, c->tex2);
+                HwBlend(c->semi);
+                C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
+            }
+        } else {
+            C3D_TexBind(0, c->tex);
+            C3D_AlphaTest(true, GPU_GREATER, 0);
+            HwBlend(-1);
+            C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
+        }
+    }
+}
+
+/* A recorded frame drawn and shown (on the render thread, or the main one on an old 3DS) */
+static void Render(const Frame *f)
+{
+    u64 t0 = svcGetSystemTick();
+    int stereo = f->eye != 0.0f;
+
+    for (int i = 0; i < f->buffers; i++) {
+        for (int e = 0; e < 2; e++) {
+            if (!buffers[i].target[e]) {
+                buffers[i].target[e] = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, -1);
+            }
+        }
+    }
+    C3D_FrameBegin(0);   /* (waits for the GPU to finish the last frame, not for the display: the game paces itself) */
+    C3D_BindProgram(&shader);
+    C3D_SetAttrInfo(&attrInfo);
+    C3D_BufInfo *buf = C3D_GetBufInfo();
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, f->vbo, sizeof(HwVertex), 3, 0x210);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+    for (int i = 0; i < f->buffers; i++) {
+        for (int e = 0; e < 2; e++) {
+            if (!buffers[i].cleared[e] && buffers[i].target[e]) {
+                C3D_RenderTargetClear(buffers[i].target[e], C3D_CLEAR_ALL, 0x000000FF, 0);
+                buffers[i].cleared[e] = 1;
+            }
+        }
+    }
+    ReplayEye(f, 0);
+    if (stereo) {
+        ReplayEye(f, 1);
+    }
+    gfxSet3D(stereo);
+    C3D_RenderTargetSetOutput(buffers[f->shown].target[0], GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    C3D_FrameDrawOn(buffers[f->shown].target[0]);   /* (marks it for the transfer even when nothing was drawn on it) */
+    if (stereo) {
+        C3D_RenderTargetSetOutput(buffers[f->shown].target[1], GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+        C3D_FrameDrawOn(buffers[f->shown].target[1]);
+    }
+    C3D_FrameEnd(0);
+    n3dsTimeRender += (double)(svcGetSystemTick() - t0) / SYSCLOCK_ARM11;
+}
+
+static void RenderMain(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        LightEvent_Wait(&renderWork);
+        if (renderQuit) {
+            break;
+        }
+        Render(&posted);
+        renderBusy = 0;
+        LightEvent_Signal(&renderDone);
+    }
+}
+
+/* The recorded frame handed over, and the next slot to record into */
+static void Submit(int shown, float eye)
+{
+    GSPGPU_FlushDataCache(vbo, sizeof(HwVertex) * vertsLen);
+    if (renderThread) {
+        while (renderBusy) {
+            LightEvent_Wait(&renderDone);   /* (the frame before this one) */
+        }
+    }
+    posted.cmds = cmds;
+    posted.cmdsLen = cmdsLen;
+    posted.vbo = vbo;
+    posted.buffers = buffersLen;
+    posted.shown = shown;
+    posted.eye = eye;
+    if (renderThread) {
+        renderBusy = 1;
+        LightEvent_Signal(&renderWork);
+    } else {
+        Render(&posted);
+    }
+    slot = (slot + 1) % SLOTS;
+    vbo = vbos[slot];
+    cmds = cmdStore[slot];
+    cmdsLen = 0;
+    vertsLen = 0;
+}
+
+/* test runs: the frames handed over drawn and shown (both eyes' framebuffers of one picture) */
+void N3dsGpuSettle(void)
+{
+    if (soft) {
+        return;
+    }
+    while (renderBusy) {
+        LightEvent_Wait(&renderDone);
+    }
+    gspWaitForVBlank();
+    gspWaitForVBlank();
+}
+
+static int fopen_exists(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+/* gpu.h -------------------------------------------------------------------------------------------------------- */
+
+int GpuInit(void)
+{
+    static int done;
+    FILE *f;
+
+    if (done) {
+        return 1;   /* (ResetGraph calls it again) */
+    }
+    done = 1;
+    f = fopen("sdmc:/3ds/wipeoutxl/softgpu", "r");
+    SoftInit();
+    if (f) {
+        fclose(f);
+        soft = 1;
+        N3dsTrace("gpu: software");
+        return 1;
+    }
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 8);
+    shaderDvlb = DVLB_ParseFile((u32 *)gpu_shbin, gpu_shbin_size);
+    shaderProgramInit(&shader);
+    shaderProgramSetVsh(&shader, &shaderDvlb->DVLE[0]);
+    uProjection = shaderInstanceGetUniformLocation(shader.vertexShader, "projection");
+    uEye = shaderInstanceGetUniformLocation(shader.vertexShader, "eye");
+    AttrInfo_Init(&attrInfo);
+    AttrInfo_AddLoader(&attrInfo, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(&attrInfo, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(&attrInfo, 2, GPU_UNSIGNED_BYTE, 4);
+    Mtx_OrthoTilt(&projection, 0.0f, 400.0f, 240.0f, 0.0f, -1.0f, 1.0f, true);
+    for (int i = 0; i < SLOTS; i++) {
+        vbos[i] = linearAlloc(sizeof(HwVertex) * VERTS_MAX);
+    }
+    slot = 0;
+    vbo = vbos[0];
+    cmds = cmdStore[0];
+    memset(hashHead, 0xFF, sizeof(hashHead));
+    for (int cls = 0, id = 0; cls < CLASSES; cls++) {
+        classFirst[cls] = id;
+        for (int k = 0; k < classCount[cls]; k++, id++) {
+            Block *e = &blocks[id];
+            e->cls = (uint8_t)cls;
+            e->next = -1;
+            if (!C3D_TexInit(&e->tex, 16 << cls, 16 << cls, GPU_RGBA5551)) {
+                N3dsTrace("gpu: out of memory for texture blocks of %d", 16 << cls);
+                classCount[cls] = k;   /* (not const after all) */
+                break;
+            }
+            C3D_TexSetFilter(&e->tex, GPU_NEAREST, GPU_NEAREST);
+            C3D_TexSetWrap(&e->tex, GPU_REPEAT, GPU_REPEAT);
+        }
+    }
+    for (int i = 0; i < STAGING_MAX; i++) {
+        C3D_TexInit(&staging[i], 512, 256, GPU_RGBA5551);
+        C3D_TexSetFilter(&staging[i], GPU_NEAREST, GPU_NEAREST);
+    }
+    {
+        /* the render thread: on the New 3DS's third core (beside the sound's, which has priority over it) */
+        bool isNew = false;
+        s32 priority = 0x30;
+        APT_CheckNew3DS(&isNew);
+        svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+        LightEvent_Init(&renderWork, RESET_ONESHOT);
+        LightEvent_Init(&renderDone, RESET_ONESHOT);
+        if (isNew && !fopen_exists("sdmc:/3ds/wipeoutxl/onecore")) {
+            renderThread = threadCreate(RenderMain, NULL, 64 * 1024, priority, 2, false);
+        }
+        N3dsTrace("gpu: render thread %p", (void *)renderThread);
+    }
+    {
+        FILE *plane = fopen("sdmc:/3ds/wipeoutxl/stereo_plane.txt", "r");   /* (tuning) */
+        if (plane) {
+            if (fscanf(plane, "%f", &stereoPlane) != 1) stereoPlane = 1000.0f;
+            fclose(plane);
+        }
+    }
+    N3dsTrace("gpu: citro3d, %lu bytes of linear memory left", (unsigned long)linearSpaceFree());
+    return 1;
+}
+
+void GpuVramChanged(int x, int y, int w, int h)
+{
+    SoftVramChanged(x, y, w, h);
+    if (!soft) {
+        Invalidate(x, y, w, h);
+    }
+}
+
+void GpuSetDrawArea(int x, int y, int w, int h, int offsetX, int offsetY)
+{
+    SoftSetDrawArea(x, y, w, h, offsetX, offsetY);
+    if (soft) {
+        return;
+    }
+    areaBuffer = BufferAt(x, y, w, h);
+    if (areaBuffer < 0 && w >= 256 && h >= 200) {
+        areaBuffer = BufferNew(x, y, w, h);
+    }
+    areaX0 = x, areaY0 = y, areaX1 = x + w, areaY1 = y + h;
+}
+
+void GpuTriangles(const GpuDrawState *s, const GpuVertex *v, int count)
+{
+    if (soft || areaBuffer < 0) {
+        SoftTriangles(s, v, count);
+        if (!soft) {
+            Invalidate(areaX0, areaY0, areaX1 - areaX0, areaY1 - areaY0);
+        }
+        return;
+    }
+    if (hwInterpolating || (s->textured && s->depth == 3)) {
+        return;
+    }
+    double t0 = Now();
+    int rect[4];
+    if (!ScreenRect(areaBuffer, areaX0, areaY0, areaX1 - areaX0, areaY1 - areaY0, rect)) {
+        return;
+    }
+    int semi = s->semi < 0 ? 255 : s->semi == 4 ? 0 : s->semi;
+    int kind = !s->textured ? KIND_FLAT : s->raw ? KIND_RAW : KIND_TEXTURED;
+    C3D_Tex *tex = NULL, *tex2 = NULL;
+    int twoPass = 0;
+    int bu = 0, bv = 0, size = 256;
+    if (s->textured) {
+        int cls = BlockOf(v, count, &bu, &bv);
+        size = 16 << cls;
+        if (semi != 255) {
+            twoPass = 1;
+            tex = BlockFor(s, 1, cls, bu, bv);
+            tex2 = BlockFor(s, 2, cls, bu, bv);
+        } else {
+            tex = BlockFor(s, 0, cls, bu, bv);
+        }
+        if (!tex && !tex2) {
+            return;
+        }
+    }
+    float scale = 1.0f / (float)size;
+    Cmd *c = Begin(areaBuffer, kind, s->textured && !twoPass ? 255 : semi, twoPass, tex, tex2, rect, (uint32_t)count);
+    if (!c) {
+        return;
+    }
+    const Buffer *b = &buffers[areaBuffer];
+    for (int i = 0; i + 3 <= count; i += 3) {
+        for (int k = 0; k < 3; k++) {
+            Put(b, &v[i + k], (v[i + k].u - (float)bu) * scale, (v[i + k].v - (float)bv) * scale);   /* (t 0: the texture's first row, stored last) */
+        }
+        c->count += 3;
+    }
+    n3dsTimeGpu += Now() - t0;
+}
+
+void GpuLine(const GpuDrawState *state, const GpuVertex *a, const GpuVertex *b)
+{
+    GpuVertex q[4];
+    float dx = b->x - a->x, dy = b->y - a->y;
+    float length = sqrtf(dx * dx + dy * dy);
+    float nx, ny;
+
+    if (length < 0.001f) {
+        dx = 1.0f;
+        dy = 0.0f;
+        length = 1.0f;
+    }
+    nx = -dy / length * 0.5f;
+    ny = dx / length * 0.5f;
+    q[0] = *a;
+    q[1] = *a;
+    q[2] = *b;
+    q[3] = *b;
+    q[0].x += nx + 0.5f; q[0].y += ny + 0.5f;
+    q[1].x -= nx - 0.5f; q[1].y -= ny - 0.5f;
+    q[2].x += nx + 0.5f; q[2].y += ny + 0.5f;
+    q[3].x -= nx - 0.5f; q[3].y -= ny - 0.5f;
+    GpuTriangles(state, q, 3);
+    GpuTriangles(state, q + 1, 3);
+}
+
+void GpuClearArea(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b)
+{
+    int buffer = soft ? -1 : BufferAt(x, y, 1, 1);
+    if (buffer < 0) {
+        SoftClearArea(x, y, w, h, r, g, b);
+        if (!soft) {
+            Invalidate(x, y, w, h);
+        }
+        return;
+    }
+    ClearBuffer(buffer, x, y, w, h, r, g, b);
+}
+
+void GpuFill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b)
+{
+    SoftFill(x, y, w, h, r, g, b);   /* (video memory too: what is filled may be read or textured from) */
+    if (soft) {
+        return;
+    }
+    Invalidate(x, y, w, h);
+    for (int i = 0; i < buffersLen; i++) {
+        ClearBuffer(i, x, y, w, h, r, g, b);
+    }
+}
+
+void GpuReadBack(int x, int y, int w, int h)
+{
+    if (!soft) {
+        for (int i = 0; i < buffersLen; i++) {
+            int rect[4];
+            static int warned;
+            if (ScreenRect(i, x, y, w, h, rect) && warned++ < 8) {
+                N3dsTrace("gpu: read back %d,%d %dx%d from buffer %d (what the GPU drew there is not in psxVram)",
+                          x, y, w, h, i);
+            }
+        }
+    }
+}
+
+void GpuWriteFramebuffer(int x, int y, int w, int h)
+{
+    if (soft) {
+        return;
+    }
+    for (int i = 0; i < buffersLen; i++) {
+        Upload(i, x, y, w, h);
+    }
+}
+
+void GpuMoveFramebuffer(int x, int y, int w, int h, int toX, int toY)
+{
+    (void)x;
+    (void)y;
+    GpuWriteFramebuffer(toX, toY, w, h);   /* (libgpu has moved it in psxVram) */
+}
+
+void GpuInterpolating(int on)
+{
+    SoftInterpolating(on);
+    hwInterpolating = on;
+}
+
+void GpuDisplayShake(int x, int y)
+{
+    SoftDisplayShake(x, y);   /* (the GPU's picture does not shake) */
+}
+
+void GpuPresent(int x, int y, int w, int h)
+{
+    if (soft) {
+        SoftPresent(x, y, w, h);
+        return;
+    }
+    if (hwInterpolating) {
+        return;
+    }
+    if (w <= 0 || h <= 0 || x < 0 || y < 0) {
+        N3dsAfterPresent();
+        return;
+    }
+    int shown = BufferAt(x, y, w > 320 ? 320 : w, h > 240 ? 240 : h);
+    if (shown < 0) {
+        /* a picture the CPU put in video memory (no drawing area there yet): a buffer for it */
+        shown = BufferNew(x, y, w, h);
+        if (shown < 0) {
+            N3dsAfterPresent();
+            return;
+        }
+        Upload(shown, x, y, w, h);
+    }
+    /* stereo: the slider's shift, and the GTE's precise vertices (their depths) for the frames after this one */
+    float slider = osGet3DSliderState();
+    {
+        static int tested = -1;
+        static float testSlider;
+        if (tested < 0) {
+            FILE *f = fopen("sdmc:/3ds/wipeoutxl/test/slider.txt", "r");   /* (test runs: Azahar's slider) */
+            tested = f && fscanf(f, "%f", &testSlider) == 1;
+            if (f) fclose(f);
+        }
+        if (tested) slider = testSlider;
+    }
+    float eye = slider > 0.0f ? slider * STEREO_PIXELS : 0.0f;
+    static float lastEye;
+    gtePrecision = eye != 0.0f;
+    if (cmdsLen || shown != lastShown || eye != lastEye) {
+        double t0 = Now();
+        Submit(shown, eye);
+        n3dsTimePresent += Now() - t0;
+        n3dsCopies++;
+        lastShown = shown;
+        lastEye = eye;
+        frame++;
+    }
+    N3dsAfterPresent();
+}

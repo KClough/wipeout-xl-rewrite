@@ -15,7 +15,14 @@ extern "C" {
 
 /* The console's video memory, 16-bit pixels; libgpu writes it, the backend
    textures from it. */
-extern uint16_t psxVram[VRAM_HEIGHT][VRAM_WIDTH];
+#ifdef __3DS__
+/* 3DS: each row a cache line further on than 2048 bytes, so that a column of texels (or of the shown picture) is not
+   all in the same few sets of the caches; everything indexes psxVram[y][x] with x < VRAM_WIDTH */
+#define VRAM_STRIDE (VRAM_WIDTH + 16)
+#else
+#define VRAM_STRIDE VRAM_WIDTH
+#endif
+extern uint16_t psxVram[VRAM_HEIGHT][VRAM_STRIDE];
 void GpuVramChanged(int x, int y, int w, int h);
 
 /* The second half of video memory, as the PlayStation's 2 MB development GPU had: rows 512 to 1023, textures
