@@ -561,6 +561,12 @@ void VsyncFunc(void)
             lastWadCurrent = wad->current;
         }
         shownPercent = loadPercent; /* Port: for LoadScreenFinish */
+#ifdef __3DS__
+        {
+            extern void N3dsBottomColour(unsigned int rgba);
+            N3dsBottomColour(0x00002EFF); /* Port: the loading screen's blue (0, 0, 0x2E) on the bottom screen too */
+        }
+#endif
         if (PortPcData()) {
             PcLoadScreen(loadFrame, loadPercent); /* Port: the PC version's loading screen (pc/pcload.c) */
         } else {

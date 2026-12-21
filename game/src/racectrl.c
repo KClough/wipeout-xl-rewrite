@@ -17,6 +17,12 @@
 #include "dynam.h"
 #include "pad.h"
 #include "../../platform/controls.h" /* Port: keyboard and gamepad glyphs and contexts */
+#ifdef __3DS__
+extern void N3dsProf(int slot); /* Port: the 3DS profile: time per stage of a race frame (host_3ds.c) */
+#define PROF(n) N3dsProf(n)
+#else
+#define PROF(n)
+#endif
 
 /* $gp-relative globals are tentative definitions; the rest are extern. */
 extern Texture         *textureTable[];
@@ -336,6 +342,9 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
         else if(gameData->rapierComplete) LoadModel(teamShip,phantomShipName);
     }
     trackNameScroll=480;gameData->raceInfo=0;medalDisplay=0;
+#ifdef __3DS__
+    { extern int portMusicOverride; portMusicOverride=0; } /* Port: each race starts on the chosen music (hud.c) */
+#endif
     PortLinkRaceView(1); /* Port: a linked race splits the window between the two players (portlink.c) */
     for(;;) {
         Restart(&locals.resetData);InitRaceData(&pauseState);
@@ -345,6 +354,7 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
            paused race's, and the first frame showed it huge beside the track. The start's view is set first. */
         if(CameraUpdate==UpdateCameraRaceStart && !PortTracing()) CameraUpdate(&raceCamera,&shipIndex[ownShip],&rescueData);
         do {
+            PROF(0);
             if(portPal) GetJoyPadPacketOnVsync(pauseState.stage); /* the European program: the link slave waits a field while a two-player pause is requested */
             buildGameKeyPad(padBuf1,playerControl);buildFixedPad(padBuf1);
             PortRaceControls((shipIndex[ownShip].attr&RACING) && pauseState.selection==-1,keyDef); /* Port: the keyboard steers the ship only while racing */
@@ -362,7 +372,7 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
             InitiateTwoPlayerPause(&pauseState);
             if(!raceEndTimer) Perform2PlayerPauseCommand(&pauseState);
             if((pauseState.selection==-1 || oneMoreTime) && !masterWait && !linkDropped) {
-                oneMoreTime=0;CheckForButtonPress();UpdateShips(shipIndex,weaponBars,shipShapeTable,weaponIndex);
+                PROF(1);oneMoreTime=0;CheckForButtonPress();UpdateShips(shipIndex,weaponBars,shipShapeTable,weaponIndex);
                 rescueData.droidUpdate(&rescueData,&shipIndex[ownShip],shipShapeTable);
                 CameraUpdate(&raceCamera,&shipIndex[ownShip],&rescueData);
                 if(shipIndex[ownShip].attr&RACING) {
@@ -401,6 +411,7 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
                     return;
                 }
             }
+            PROF(2);
             if(scoreTabData.nameEntryActive!=1 && !raceEndTimer) {
                 UpdateRaceHud(shipIndex,&speedoHud,pauseState.selection,gameData,&scoreTabData);
                 if(shipIndex[ownShip].update==UpdatePlayerShip || shipIndex[ownShip].update==UpdateRescueDroid || (shipIndex[ownShip].update==UpdateDroneShip && shipIndex[ownShip].autopilotCount>0)) {
@@ -416,6 +427,7 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
                 MoveMonoRail(monoRailObjs,6,&monoRail,shipIndex,pauseState.selection);InitTrainLights(prmObjects,prmCount,monoRailObjs,pauseState.selection);
             }
             if(gameData->actTrackNum==6 || gameData->actTrackNum==7) Video(videoObjects,videoCount);
+            PROF(3);
             {
                 char *trackPackets = nextPrim.ptr; /* Port: the track's packets, for the shadows (libgpu.c) */
                 if(!(shipIndex[ownShip].attr&RACING) || shipTargetIndex[ownShip]>=0) DrawAllTrack(&raceCamera,trackCache);
@@ -423,11 +435,11 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
                 PortTrackPackets(trackPackets, nextPrim.ptr);
                 PortTrackPools();
             }
-            DrawShadow(shipShapeTable,shipIndex,shadowData);
+            PROF(4);DrawShadow(shipShapeTable,shipIndex,shadowData);
             DrawShips(shipIndex,shipShapeTable,ownShip,raceCamera,pauseState.selection);
-            if(!medalDisplay) DrawLandscape(&shipIndex[ownShip],&raceCamera);
+            PROF(5);if(!medalDisplay) DrawLandscape(&shipIndex[ownShip],&raceCamera);
             if(!medalDisplay) PortFarDraw(&raceCamera,shipIndex,shipShapeTable); /* Port: the rest of the track in view (portfar.h) */
-            PortWideScene(); /* Port: widescreen shows the race wide */
+            PROF(6);PortWideScene(); /* Port: widescreen shows the race wide */
             PortInfoRaceDrawn(); /* Port: ... and the frame recorder's info.json says it is a race (portinfo.c) */
             if(medalDisplay) PortHudInPlace(); /* Port: ... the results' text and medal where the game puts them */
             /* the sky is drawn around the camera; on track 17 it also bobs with the camera's height */
@@ -551,13 +563,14 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
             /* the fields the last frame took (Swap); a link slave uses the master's count */
             if(gameType!=GAME_LINK_SLAVE) advance=menuSendFlags;else advance=menuRecvFlags;
             cardNum-=advance*30;heading-=advance*15;
-            Swap();firstTimeIn=0;UpdateNotes(0);
+            PROF(7);Swap();PROF(0);firstTimeIn=0;UpdateNotes(0);
             PortAutoSave(gameData,0); /* Port: the game saves itself: records, medals (portsave.c) */
         } while(!linkRaceDone || (gameType!=GAME_SINGLE_PLAYER && !remoteRaceDone));
         attractMode=0;
     }
 }
 #undef CHECKPOINTS
+#undef PROF
 
 /* Creates the resident skeletons, ship data, weapons and textures that stay loaded for the whole game. */
 void InitResident(void)

@@ -15,6 +15,13 @@
      Pictures the CPU writes into a buffer go to the target through a staging texture.
    - The frame's draws are recorded and replayed at the present inside one citro3d frame (as the WipEout 1 port does;
      stereo is a second replay with each vertex shifted by its depth, and the replay can move to another core).
+   - A race's HUD (libgpu.c's psxHudLayer) goes to the bottom screen: each buffer has a 320x240 target for it beside
+     its picture, cleared when the buffer is drawn into, shown with the buffer (sdmc:/3ds/wipeoutxl/hudtop keeps it
+     on the top screen).
+   - Quality (sdmc:/3ds/wipeoutxl/gfx.txt, "<aa> <bilinear>", changed by tapping the bottom screen's upper half:
+     left third toggles bilinear, middle perspective, right cycles aa): aa 1 = none, 2 = targets twice as tall in landscape (480 rows, RGBA8) averaged down
+     by the display transfer, 4 = 2x2 (RGB565, for video memory); bilinear filters the 3D scene's textures (not the HUD
+     or 1:1 sprites), with transparent texels given a neighbour's colour and coordinates on texel centres.
    - Anything else (a drawing area that is not a buffer) is drawn by the software renderer into psxVram (gpu_soft.h),
      as is everything when sdmc:/3ds/wipeoutxl/softgpu exists (to compare). */
 #include <citro3d.h>
@@ -55,6 +62,18 @@
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
      GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
+/* Quality (gfx.txt): anti-aliasing 1, 2 or 4, and bilinear filtering of the scene */
+static int aaMode = 2, aaWanted = 2, aaX = 1, aaY = 2;   /* aaX landscape columns, aaY rows, per screen pixel */
+static int bilinear = 1;
+static int perspective = 1;        /* textures in perspective (the GTE's precise vertices on: their depths) */
+static u32 TopTransferFlags(void)
+{
+    return GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+           GX_TRANSFER_IN_FORMAT(aaMode == 4 ? GX_TRANSFER_FMT_RGB565 : GX_TRANSFER_FMT_RGBA8) |
+           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+           GX_TRANSFER_SCALING(aaMode == 4 ? GX_TRANSFER_SCALE_XY : aaMode == 2 ? GX_TRANSFER_SCALE_X : GX_TRANSFER_SCALE_NO);
+}
+
 #define VERTS_MAX (3 * 24000)   /* a frame's */
 #define CMDS_MAX 8192
 /* cached texture blocks by size (16 << class): 7.3 MB of linear memory */
@@ -68,6 +87,7 @@ static int classCount[CLASSES] = {1024, 1024, 512, 96, 32};
 
 typedef struct {
     float x, y, z;
+    float w;                      /* perspective: the depth (1: none, affine) */
     float s, t;
     uint8_t r, g, b, a;
 } HwVertex;
@@ -82,10 +102,14 @@ typedef struct {
 
 enum { KIND_FLAT, KIND_TEXTURED, KIND_RAW, KIND_UPLOAD };
 
-/* a draw of the frame being recorded: vertices [first, first + count) */
+/* a draw of the frame being recorded: vertices [first, first + count); buffer from BUFFERS_MAX on: that buffer's HUD
+   (the bottom screen's target, HUD + BUFFERS_MAX) */
+#define HUD(buffer) ((buffer) + BUFFERS_MAX)
+#define HUD_BACKGROUND 0x000042FF   /* (RGBA) the menus' and loading screens' dark blue, 0,0,66 */
 typedef struct {
     uint8_t buffer, kind, semi;   /* semi: -1 (255) opaque, 0-3 the console's modes */
     uint8_t twoPass;              /* textured semi: opaque texels then the blended ones */
+    uint8_t filter;               /* bilinear */
     C3D_Tex *tex, *tex2;          /* (twoPass: tex the opaque texels', tex2 the semi-transparent ones') */
     int16_t sx0, sy0, sx1, sy1;   /* scissor, screen pixels (landscape) */
     uint32_t first, count;
@@ -95,6 +119,7 @@ typedef struct {
     int x, y, w, h;               /* the area of video memory */
     C3D_RenderTarget *target[2];  /* left eye, right eye (made and used on the render thread) */
     int cleared[2];
+    C3D_RenderTarget *hud;        /* the race HUD drawn with this picture, for the bottom screen (render thread) */
 } Buffer;
 
 static int soft;                  /* everything in software */
@@ -102,7 +127,15 @@ static DVLB_s *shaderDvlb;
 static shaderProgram_s shader;
 static int uProjection;
 static C3D_AttrInfo attrInfo;
-static C3D_Mtx projection;
+static C3D_Mtx projection, projectionBottom;
+static int hudBottom;             /* the race HUD on the bottom screen */
+extern int psxHudLayer;           /* (libgpu.c) a race HUD packet is being drawn */
+static int putHud;                /* Put: a HUD vertex (bottom screen: no margin, no depth) */
+extern int psxHudPacket;          /* (libgpu.c) any HUD packet */
+extern int psxHudUpscaled;        /* (libgpu.c) the bottom screen's weapon: drawn at 3x its texels */
+extern int psxHudKeptTop;         /* (libgpu.c) the speedometer: in widescreen, moved to the bottom-right corner */
+static float putShift;            /* Put: columns added (the speedometer's move) */
+static int recordFilter;          /* NewCmd: the draw is filtered */
 /* Frames in flight: the one being recorded, the one the render thread replays, the one the GPU draws. */
 #define SLOTS 3
 static HwVertex *vbos[SLOTS];
@@ -121,8 +154,12 @@ typedef struct {
     int buffers;                  /* buffers in use (their targets are made on the render thread) */
     int shown;
     float eye;                    /* stereo: pixels of shift at factor 1 (0: 2D) */
+    uint32_t bottom;              /* the bottom screen's background (RGBA) */
 } Frame;
+static uint32_t bottomWanted;     /* N3dsBottomColour's for the frame being built (0: HUD_BACKGROUND) */
+static int titleSeen;             /* until the title screen, the bottom screen stays black */
 static Frame posted;
+double n3dsTimeWaitRender;        /* seconds the main thread waited for the render thread (the profile) */
 static Thread renderThread;
 static LightEvent renderWork, renderDone;
 static volatile int renderBusy, renderQuit;
@@ -194,10 +231,12 @@ static void Unhash(int id)
     }
 }
 
-static void Decode(Block *e, const GpuDrawState *s, int variant, int bu, int bv)
+static uint16_t lin[256 * 256];   /* the block decoded, untiled (bilinear's transparent texels, the upscaled weapon) */
+
+/* a block decoded into lin, and into e's texture (none: lin only) */
+static void Decode(Block *e, int size, const GpuDrawState *s, int variant, int bu, int bv)
 {
-    uint16_t *out = e->tex.data;
-    int size = 16 << e->cls;
+    uint16_t *out = e ? e->tex.data : NULL;
     unsigned mU = (unsigned)s->windowMaskX * 8, mV = (unsigned)s->windowMaskY * 8;
     unsigned oU = (unsigned)s->windowOffsetX * 8 & mU, oV = (unsigned)s->windowOffsetY * 8 & mV;
     const uint16_t *clut;
@@ -213,6 +252,7 @@ static void Decode(Block *e, const GpuDrawState *s, int variant, int bu, int bv)
         const uint16_t *row = psxVram[(s->pageY + vv) & (VRAM_HEIGHT - 1)];
         uint32_t yb = (uint32_t)(size - 1 - y);   /* (rows from the bottom) */
         uint32_t ty = ((yb >> 3) * (uint32_t)(size >> 3) << 6) | ((yb & 1) << 1) | ((yb & 2) << 2) | ((yb & 4) << 3);
+        uint16_t *linRow = &lin[y * size];
         for (int x = 0; x < size; x++) {
             unsigned u = (unsigned)(bu + x) & 255, uu = (u & ~mU) | oU;
             uint32_t m = (uint32_t)x & 7;
@@ -226,7 +266,35 @@ static void Decode(Block *e, const GpuDrawState *s, int variant, int bu, int bv)
                 c = row[(s->pageX + uu) & (VRAM_WIDTH - 1)];
             }
             int a = c != 0 && (variant == 0 || (variant == 1 ? !(c & 0x8000) : (c & 0x8000)));
-            out[ty + tx] = To5551(c, a);
+            linRow[x] = To5551(c, a);
+            if (out) out[ty + tx] = linRow[x];
+        }
+    }
+    if (!out) {
+        return;
+    }
+    if (bilinear) {
+        /* a transparent texel takes the colour of an opaque one beside it (filtering blends its colour into the
+           edge: black fringes otherwise) */
+        for (int y = 0; y < size; y++) {
+            uint32_t yb = (uint32_t)(size - 1 - y);
+            uint32_t ty = ((yb >> 3) * (uint32_t)(size >> 3) << 6) | ((yb & 1) << 1) | ((yb & 2) << 2) | ((yb & 4) << 3);
+            const uint16_t *r = &lin[y * size];
+            for (int x = 0; x < size; x++) {
+                if (r[x] & 1) {
+                    continue;
+                }
+                uint16_t n = 0;
+                if (x > 0 && (r[x - 1] & 1)) n = r[x - 1];
+                else if (x + 1 < size && (r[x + 1] & 1)) n = r[x + 1];
+                else if (y > 0 && (r[x - size] & 1)) n = r[x - size];
+                else if (y + 1 < size && (r[x + size] & 1)) n = r[x + size];
+                if (n) {
+                    uint32_t m = (uint32_t)x & 7;
+                    uint32_t tx = (((uint32_t)x >> 3) << 6) | (m & 1) | ((m & 2) << 1) | ((m & 4) << 2);
+                    out[ty + tx] = (uint16_t)(n & ~1);
+                }
+            }
         }
     }
     C3D_TexFlush(&e->tex);
@@ -267,42 +335,148 @@ static C3D_Tex *BlockFor(const GpuDrawState *s, int variant, int cls, int bu, in
     e->used = frame;
     e->next = hashHead[h];
     hashHead[h] = (int16_t)id;
-    Decode(e, s, variant, bu, bv);
+    Decode(e, 16 << e->cls, s, variant, bu, bv);
     n3dsDecodes[cls]++;
     return &e->tex;
 }
 
 /* the CPU wrote video memory: blocks of pages and palettes under it are dropped (kept from reuse until the GPU is past
    them) */
+/* whether the CPU's write to video memory touches a block's texels or palette */
+static int KeyHit(uint64_t key, int x, int y, int w, int h)
+{
+    int depth = (int)(key >> 1) & 3;
+    int px = (int)((key >> 3) & 15) << 6, py = (int)((key >> 7) & 1) << 8;
+    int pw = depth == 0 ? 64 : depth == 1 ? 128 : 256, ph = 256;
+    if (!((key >> 23) & 0xFFFFF)) {
+        /* no texture window: only the block's own texels (an animated texture written each frame beside it on
+           the page left the page's big blocks decoded again every picture) */
+        int shift = 2 - depth, size = 16 << ((key >> 45) & 7);
+        int bu = (int)((key >> 48) & 15) << 4, bv = (int)((key >> 52) & 15) << 4;
+        px += bu >> shift;
+        pw = size >> shift;
+        py += bv;
+        ph = size;
+    }
+    int hit = x < px + pw && x + w > px && y < py + ph && y + h > py;
+    if (!hit && depth < 2) {
+        int cx = (int)((key >> 8) & 63) << 4, cy = (int)((key >> 14) & 511);
+        int cw = depth == 0 ? 16 : 256;
+        hit = x < cx + cw && x + w > cx && y <= cy && y + h > cy;
+    }
+    return hit;
+}
+
+/* The bottom screen's weapon, drawn at three times its texels: its block upscaled with Scale3x (AdvMAME3x: edges
+   and diagonals follow the art, every texel one of its own colours: no blur), once per texture, kept in a few
+   256x256 textures (192 used) */
+#define UP_MAX 8
+static struct {
+    uint64_t key;
+    uint32_t used;
+    C3D_Tex tex;
+} ups[UP_MAX];
+static uint16_t lin3[192 * 192];
+
+static void Scale3x(const uint16_t *in, int size, uint16_t *out)
+{
+    int w3 = size * 3;
+    for (int y = 0; y < size; y++) {
+        int ym = y > 0 ? y - 1 : y, yp = y + 1 < size ? y + 1 : y;
+        for (int x = 0; x < size; x++) {
+            int xm = x > 0 ? x - 1 : x, xp = x + 1 < size ? x + 1 : x;
+            uint16_t A = in[ym * size + xm], B = in[ym * size + x], C = in[ym * size + xp];
+            uint16_t D = in[y * size + xm], E = in[y * size + x], F = in[y * size + xp];
+            uint16_t G = in[yp * size + xm], H = in[yp * size + x], I = in[yp * size + xp];
+            uint16_t e[9] = {E, E, E, E, E, E, E, E, E};
+            if (B != H && D != F) {
+                e[0] = D == B ? D : E;
+                e[1] = (D == B && E != C) || (B == F && E != A) ? B : E;
+                e[2] = B == F ? F : E;
+                e[3] = (D == B && E != G) || (D == H && E != A) ? D : E;
+                e[5] = (B == F && E != I) || (H == F && E != C) ? F : E;
+                e[6] = D == H ? D : E;
+                e[7] = (D == H && E != I) || (H == F && E != G) ? H : E;
+                e[8] = H == F ? F : E;
+            }
+            uint16_t *o = &out[(y * 3) * w3 + x * 3];
+            for (int j = 0; j < 3; j++) {
+                o[j * w3 + 0] = e[j * 3 + 0];
+                o[j * w3 + 1] = e[j * 3 + 1];
+                o[j * w3 + 2] = e[j * 3 + 2];
+            }
+        }
+    }
+}
+
+static C3D_Tex *UpscaledFor(const GpuDrawState *s, int cls, int bu, int bv)
+{
+    uint64_t key = BlockKey(s, 0, cls, bu, bv);
+    int id = -1;
+
+    for (int i = 0; i < UP_MAX; i++) {
+        if (ups[i].key == key) {
+            ups[i].used = frame;
+            return &ups[i].tex;
+        }
+    }
+    for (int i = 0; i < UP_MAX; i++) {
+        if (ups[i].used + 3 <= frame && (id < 0 || ups[i].used < ups[id].used)) {
+            id = i;
+        }
+    }
+    if (id < 0) {
+        return NULL;
+    }
+    if (!ups[id].tex.data) {
+        if (!C3D_TexInit(&ups[id].tex, 256, 256, GPU_RGBA5551)) {
+            return NULL;
+        }
+        C3D_TexSetFilter(&ups[id].tex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&ups[id].tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    }
+    int size = 16 << cls, w3 = size * 3;
+    Decode(NULL, size, s, 0, bu, bv);
+    Scale3x(lin, size, lin3);
+    uint16_t *out = ups[id].tex.data;
+    for (int y = 0; y < w3; y++) {
+        uint32_t yb = (uint32_t)(255 - y);   /* (rows from the bottom) */
+        uint32_t ty = ((yb >> 3) * 32 << 6) | ((yb & 1) << 1) | ((yb & 2) << 2) | ((yb & 4) << 3);
+        for (int x = 0; x < w3; x++) {
+            uint32_t m = (uint32_t)x & 7;
+            uint32_t tx = (((uint32_t)x >> 3) << 6) | (m & 1) | ((m & 2) << 1) | ((m & 4) << 2);
+            out[ty + tx] = lin3[y * w3 + x];
+        }
+    }
+    C3D_TexFlush(&ups[id].tex);
+    ups[id].key = key;
+    ups[id].used = frame;
+    return &ups[id].tex;
+}
+
 static void Invalidate(int x, int y, int w, int h)
 {
     for (int i = 0; i < BLOCKS_MAX; i++) {
         Block *p = &blocks[i];
-        if (!p->key) {
-            continue;
-        }
-        int depth = (int)(p->key >> 1) & 3;
-        int px = (int)((p->key >> 3) & 15) << 6, py = (int)((p->key >> 7) & 1) << 8;
-        int pw = depth == 0 ? 64 : depth == 1 ? 128 : 256, ph = 256;
-        if (!((p->key >> 23) & 0xFFFFF)) {
-            /* no texture window: only the block's own texels (an animated texture written each frame beside it on
-               the page left the page's big blocks decoded again every picture) */
-            int shift = 2 - depth, size = 16 << ((p->key >> 45) & 7);
-            int bu = (int)((p->key >> 48) & 15) << 4, bv = (int)((p->key >> 52) & 15) << 4;
-            px += bu >> shift;
-            pw = size >> shift;
-            py += bv;
-            ph = size;
-        }
-        int hit = x < px + pw && x + w > px && y < py + ph && y + h > py;
-        if (!hit && depth < 2) {
-            int cx = (int)((p->key >> 8) & 63) << 4, cy = (int)((p->key >> 14) & 511);
-            int cw = depth == 0 ? 16 : 256;
-            hit = x < cx + cw && x + w > cx && y <= cy && y + h > cy;
-        }
-        if (hit) {
+        if (p->key && KeyHit(p->key, x, y, w, h)) {
             Unhash(i);
             p->key = 0;   /* (p->used keeps it from reuse until the GPU is past it) */
+        }
+    }
+    for (int i = 0; i < UP_MAX; i++) {
+        if (ups[i].key && KeyHit(ups[i].key, x, y, w, h)) {
+            ups[i].key = 0;
+        }
+    }
+}
+
+/* every block dropped (bilinear switched: the transparent texels' colours differ) */
+static void InvalidateAll(void)
+{
+    for (int i = 0; i < BLOCKS_MAX; i++) {
+        if (blocks[i].key) {
+            Unhash(i);
+            blocks[i].key = 0;
         }
     }
 }
@@ -362,9 +536,38 @@ static int BufferNew(int x, int y, int w, int h)
     Buffer *b = &buffers[buffersLen];
     b->x = x, b->y = y, b->w = w > 320 ? 320 : w, b->h = h > 240 ? 240 : h;
     b->target[0] = b->target[1] = NULL;
+    b->hud = NULL;
     b->cleared[0] = b->cleared[1] = 0;
     N3dsTrace("gpu: buffer %d at %d,%d %dx%d", buffersLen, x, y, b->w, b->h);
     return buffersLen++;
+}
+
+/* Widescreen (gfx.txt's third number): the game draws its scene 40 columns wider each side (PortScreenMargin: it
+   culls and projects for them), drawn across the top screen's whole 400 */
+#define WIDE_MARGIN 40
+static int wide;
+
+int PortScreenMargin(void)
+{
+    return wide && !soft ? WIDE_MARGIN : 0;
+}
+
+static int ScreenRect(int buffer, int x, int y, int w, int h, int r[4]);
+extern int PsxRaceFrame(void);
+
+/* ScreenRect, a rectangle across the whole buffer reaching over the sides too with widescreen (the scene's drawing
+   area, its clears) */
+static int ScreenRectWide(int buffer, int x, int y, int w, int h, int r[4])
+{
+    if (!ScreenRect(buffer, x, y, w, h, r)) {
+        return 0;
+    }
+    extern int PsxRaceFrame(void);
+    if (wide && PsxRaceFrame() && r[0] == LEFT && r[2] == LEFT + buffers[buffer].w && buffers[buffer].w == 320) {
+        r[0] = LEFT - WIDE_MARGIN;
+        r[2] = LEFT + 320 + WIDE_MARGIN;
+    }
+    return 1;
 }
 
 /* the overlap of a rectangle of video memory with a buffer, in screen pixels; 0 if none */
@@ -395,13 +598,14 @@ static Cmd *NewCmd(int buffer, int kind, int semi, const int scissor[4], uint32_
         Cmd *l = &cmds[cmdsLen - 1];
         if (l->buffer == buffer && l->kind == kind && l->semi == (uint8_t)semi && l->first + l->count == vertsLen &&
             l->sx0 == scissor[0] && l->sy0 == scissor[1] && l->sx1 == scissor[2] && l->sy1 == scissor[3] &&
-            kind != KIND_UPLOAD) {
+            l->filter == recordFilter && kind != KIND_UPLOAD) {
             return l;   /* (the caller checks the textures) */
         }
     }
     memset(c, 0, sizeof(*c));
     c->buffer = (uint8_t)buffer, c->kind = (uint8_t)kind, c->semi = (uint8_t)semi;
     c->sx0 = (int16_t)scissor[0], c->sy0 = (int16_t)scissor[1], c->sx1 = (int16_t)scissor[2], c->sy1 = (int16_t)scissor[3];
+    c->filter = (uint8_t)recordFilter;
     c->first = vertsLen;
     cmdsLen++;
     return c;
@@ -432,24 +636,35 @@ static Cmd *Begin(int buffer, int kind, int semi, int twoPass, C3D_Tex *tex, C3D
 static inline void Put(const Buffer *b, const GpuVertex *v, float s, float t)
 {
     HwVertex *o = &vbo[vertsLen++];
-    o->x = (float)LEFT + v->x - (float)b->x;
+    o->x = (float)(putHud ? 0 : LEFT) + putShift + v->x - (float)b->x;
     o->y = v->y - (float)b->y;
-    if (v->w > 0.0f) {
+    if (putHud) {
+        o->z = 0.0f;
+    } else if (v->w > 0.0f) {
         float f = 1.0f - stereoPlane / v->w;
         o->z = f < 0.0f ? 0.0f : f;   /* (nothing in front of the screen: the ship and what is nearer on it) */
     } else {
         o->z = 0.0f;   /* no depth (the HUD, pictures, fills): on the screen's plane */
     }
+    o->w = perspective && !putHud && v->w > 0.0f ? v->w * (1.0f / 256.0f) : 1.0f;
     o->s = s, o->t = t;
     o->r = v->r, o->g = v->g, o->b = v->b, o->a = 255;
 }
 
+static void ClearRect(int buffer, const int rect[4], uint8_t r, uint8_t g, uint8_t bl);
+
 static void ClearBuffer(int buffer, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t bl)
 {
     int rect[4];
-    if (!ScreenRect(buffer, x, y, w, h, rect)) {
+    if (!ScreenRectWide(buffer, x, y, w, h, rect)) {
         return;
     }
+    ClearRect(buffer, rect, r, g, bl);
+}
+
+/* a rectangle of a buffer's target (screen pixels) filled */
+static void ClearRect(int buffer, const int rect[4], uint8_t r, uint8_t g, uint8_t bl)
+{
     Cmd *c = Begin(buffer, KIND_FLAT, 255, 0, NULL, NULL, rect, 6);
     if (!c) {
         return;
@@ -523,9 +738,14 @@ static void Upload(int buffer, int x, int y, int w, int h)
 
 static void Scissor(const Cmd *c)
 {
-    /* a target is the screen's framebuffer: 240 wide, 400 high, landscape x down it from the top and y across it
-       from the right */
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, 240 - c->sy1, 400 - c->sx1, 240 - c->sy0, 400 - c->sx0);
+    /* a target is the screen's framebuffer: 240 wide, 400 high (the bottom's 320), landscape x down it from the top
+       and y across it from the right */
+    if (c->buffer >= BUFFERS_MAX) {
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, 240 - c->sy1, 320 - c->sx1, 240 - c->sy0, 320 - c->sx0);
+    } else {
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, (240 - c->sy1) * aaY, (400 - c->sx1) * aaX, (240 - c->sy0) * aaY,
+                       (400 - c->sx0) * aaX);
+    }
 }
 
 static void HwBlend(int semi)
@@ -583,11 +803,20 @@ static void ReplayEye(const Frame *f, int eye)
         if (!c->count) {
             continue;
         }
+        if (c->buffer >= BUFFERS_MAX && eye) {
+            continue;   /* (the bottom screen has one picture) */
+        }
         if (c->buffer != target) {
             target = c->buffer;
-            C3D_FrameDrawOn(buffers[target].target[eye]);
-            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProjection, &projection);
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, uEye, shift.x, shift.y, shift.z, shift.w);
+            if (target >= BUFFERS_MAX) {
+                C3D_FrameDrawOn(buffers[target - BUFFERS_MAX].hud);
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProjection, &projectionBottom);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, uEye, 0.0f, 0.0f, 0.0f, 0.0f);
+            } else {
+                C3D_FrameDrawOn(buffers[target].target[eye]);
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProjection, &projection);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, uEye, shift.x, shift.y, shift.z, shift.w);
+            }
         }
         if (c->kind != kind) {
             kind = c->kind;
@@ -604,20 +833,25 @@ static void ReplayEye(const Frame *f, int eye)
             HwBlend(-1);
             C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
         } else if (c->twoPass) {
-            C3D_AlphaTest(true, GPU_GREATER, 0);
+            GPU_TEXTURE_FILTER_PARAM f = c->filter ? GPU_LINEAR : GPU_NEAREST;
+            C3D_AlphaTest(true, GPU_GREATER, c->filter ? 0x7F : 0);
             if (c->tex) {
+                C3D_TexSetFilter(c->tex, f, f);
                 C3D_TexBind(0, c->tex);
                 HwBlend(-1);
                 C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
             }
             if (c->tex2) {
+                C3D_TexSetFilter(c->tex2, f, f);
                 C3D_TexBind(0, c->tex2);
                 HwBlend(c->semi);
                 C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
             }
         } else {
+            GPU_TEXTURE_FILTER_PARAM f = c->filter ? GPU_LINEAR : GPU_NEAREST;
+            C3D_TexSetFilter(c->tex, f, f);
             C3D_TexBind(0, c->tex);
-            C3D_AlphaTest(true, GPU_GREATER, 0);
+            C3D_AlphaTest(true, GPU_GREATER, c->filter ? 0x7F : 0);
             HwBlend(-1);
             C3D_DrawArrays(GPU_TRIANGLES, (int)c->first, (int)c->count);
         }
@@ -630,14 +864,36 @@ static void Render(const Frame *f)
     u64 t0 = svcGetSystemTick();
     int stereo = f->eye != 0.0f;
 
+    C3D_FrameBegin(0);   /* (waits for the GPU to finish the last frame, not for the display: the game paces itself) */
+    if (aaWanted != aaMode) {
+        /* anti-aliasing switched: the pictures' targets made again at the new size (the GPU is past the old ones) */
+        for (int i = 0; i < BUFFERS_MAX; i++) {
+            for (int e = 0; e < 2; e++) {
+                if (buffers[i].target[e]) {
+                    C3D_RenderTargetDelete(buffers[i].target[e]);
+                    buffers[i].target[e] = NULL;
+                }
+                buffers[i].cleared[e] = 0;
+            }
+        }
+        aaMode = aaWanted;
+        aaX = aaMode == 4 ? 2 : 1;
+        aaY = aaMode == 1 ? 1 : 2;
+    }
     for (int i = 0; i < f->buffers; i++) {
         for (int e = 0; e < 2; e++) {
             if (!buffers[i].target[e]) {
-                buffers[i].target[e] = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, -1);
+                buffers[i].target[e] = C3D_RenderTargetCreate(240 * aaY, 400 * aaX,
+                                                              aaMode == 4 ? GPU_RB_RGB565 : GPU_RB_RGBA8, -1);
+                if (!buffers[i].target[e]) {
+                    N3dsTrace("gpu: no video memory for a %dx%d target", 240 * aaY, 400 * aaX);
+                }
             }
         }
+        if (hudBottom && !buffers[i].hud) {
+            buffers[i].hud = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, -1);
+        }
     }
-    C3D_FrameBegin(0);   /* (waits for the GPU to finish the last frame, not for the display: the game paces itself) */
     C3D_BindProgram(&shader);
     C3D_SetAttrInfo(&attrInfo);
     C3D_BufInfo *buf = C3D_GetBufInfo();
@@ -648,8 +904,20 @@ static void Render(const Frame *f)
     for (int i = 0; i < f->buffers; i++) {
         for (int e = 0; e < 2; e++) {
             if (!buffers[i].cleared[e] && buffers[i].target[e]) {
-                C3D_RenderTargetClear(buffers[i].target[e], C3D_CLEAR_ALL, 0x000000FF, 0);
+                C3D_RenderTargetClear(buffers[i].target[e], C3D_CLEAR_ALL, aaMode == 4 ? 0 : 0x000000FF, 0);
                 buffers[i].cleared[e] = 1;
+            }
+        }
+    }
+    if (hudBottom) {
+        /* a buffer drawn into has a new picture: its HUD starts afresh (none outside races) */
+        unsigned drawn = 0;
+        for (int i = 0; i < f->cmdsLen; i++) {
+            drawn |= 1u << (f->cmds[i].buffer % BUFFERS_MAX);
+        }
+        for (int i = 0; i < f->buffers; i++) {
+            if ((drawn >> i) & 1) {
+                C3D_RenderTargetClear(buffers[i].hud, C3D_CLEAR_ALL, f->bottom, 0);
             }
         }
     }
@@ -658,11 +926,15 @@ static void Render(const Frame *f)
         ReplayEye(f, 1);
     }
     gfxSet3D(stereo);
-    C3D_RenderTargetSetOutput(buffers[f->shown].target[0], GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    C3D_RenderTargetSetOutput(buffers[f->shown].target[0], GFX_TOP, GFX_LEFT, TopTransferFlags());
     C3D_FrameDrawOn(buffers[f->shown].target[0]);   /* (marks it for the transfer even when nothing was drawn on it) */
     if (stereo) {
-        C3D_RenderTargetSetOutput(buffers[f->shown].target[1], GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+        C3D_RenderTargetSetOutput(buffers[f->shown].target[1], GFX_TOP, GFX_RIGHT, TopTransferFlags());
         C3D_FrameDrawOn(buffers[f->shown].target[1]);
+    }
+    if (hudBottom) {
+        C3D_RenderTargetSetOutput(buffers[f->shown].hud, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+        C3D_FrameDrawOn(buffers[f->shown].hud);
     }
     C3D_FrameEnd(0);
     n3dsTimeRender += (double)(svcGetSystemTick() - t0) / SYSCLOCK_ARM11;
@@ -687,9 +959,11 @@ static void Submit(int shown, float eye)
 {
     GSPGPU_FlushDataCache(vbo, sizeof(HwVertex) * vertsLen);
     if (renderThread) {
+        double w0 = Now();
         while (renderBusy) {
             LightEvent_Wait(&renderDone);   /* (the frame before this one) */
         }
+        n3dsTimeWaitRender += Now() - w0;
     }
     posted.cmds = cmds;
     posted.cmdsLen = cmdsLen;
@@ -697,6 +971,8 @@ static void Submit(int shown, float eye)
     posted.buffers = buffersLen;
     posted.shown = shown;
     posted.eye = eye;
+    posted.bottom = !titleSeen ? 0x000000FF : bottomWanted ? bottomWanted : HUD_BACKGROUND;
+    bottomWanted = 0;
     if (renderThread) {
         renderBusy = 1;
         LightEvent_Signal(&renderWork);
@@ -730,6 +1006,63 @@ static int fopen_exists(const char *path)
     return f != NULL;
 }
 
+/* a primitive drawn at its texels' size (a sprite, a 2D picture): not filtered */
+static int OneToOne(const GpuVertex *v)
+{
+    float sa = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
+    float ta = (v[1].u - v[0].u) * (v[2].v - v[0].v) - (v[2].u - v[0].u) * (v[1].v - v[0].v);
+    if (sa < 0.0f) sa = -sa;
+    if (ta < 0.0f) ta = -ta;
+    return sa > 0.0f && ta > sa * 0.8f && ta < sa * 1.25f;
+}
+
+static void SaveGfx(void)
+{
+    FILE *g = fopen("sdmc:/3ds/wipeoutxl/gfx.txt", "w");
+    if (g) {
+        fprintf(g, "%d %d %d %d\n", aaWanted, bilinear, wide, perspective);
+        fclose(g);
+    }
+    N3dsTrace("gpu: aa %d, bilinear %d, perspective %d", aaWanted, bilinear, perspective);
+}
+
+/* the race HUD is on the bottom screen (hud.c: its music panel) */
+int N3dsHudBottom(void)
+{
+    return hudBottom;
+}
+
+/* the bottom screen's background for the screen being built, when not HUD_BACKGROUND: black under the title, the
+   loading screens' blue under them (main.c, progress.c, menus.c call it each frame) */
+void N3dsBottomColour(unsigned int rgba)
+{
+    bottomWanted = rgba;
+}
+
+/* the title screen is up (main.c): from now on the bottom screen takes its colours */
+void N3dsTitleSeen(void)
+{
+    titleSeen = 1;
+}
+
+/* a new touch of the bottom screen since the last call, and where (hud.c's music panel) */
+int N3dsTouchTap(int *x, int *y)
+{
+    extern int n3dsTestTouch(int *x, int *y);
+    static int was;
+    int tx, ty, test = n3dsTestTouch(&tx, &ty);
+    int now = test || (hidKeysHeld() & KEY_TOUCH) != 0, tap = now && !was;
+    was = now;
+    if (tap && test) {
+        *x = tx, *y = ty;
+    } else if (tap) {
+        touchPosition tp;
+        hidTouchRead(&tp);
+        *x = tp.px, *y = tp.py;
+    }
+    return tap;
+}
+
 /* gpu.h -------------------------------------------------------------------------------------------------------- */
 
 int GpuInit(void)
@@ -756,10 +1089,45 @@ int GpuInit(void)
     uProjection = shaderInstanceGetUniformLocation(shader.vertexShader, "projection");
     uEye = shaderInstanceGetUniformLocation(shader.vertexShader, "eye");
     AttrInfo_Init(&attrInfo);
-    AttrInfo_AddLoader(&attrInfo, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(&attrInfo, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&attrInfo, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(&attrInfo, 2, GPU_UNSIGNED_BYTE, 4);
     Mtx_OrthoTilt(&projection, 0.0f, 400.0f, 240.0f, 0.0f, -1.0f, 1.0f, true);
+    Mtx_OrthoTilt(&projectionBottom, 0.0f, 320.0f, 240.0f, 0.0f, -1.0f, 1.0f, true);
+    hudBottom = !fopen_exists("sdmc:/3ds/wipeoutxl/hudtop");
+    {
+        FILE *g = fopen("sdmc:/3ds/wipeoutxl/gfx.txt", "r");
+        int aa, bi, wi, pe;
+        if (g) {
+            int n = fscanf(g, "%d %d %d %d", &aa, &bi, &wi, &pe);
+            if (n >= 2) {
+                aaWanted = aa == 1 || aa == 4 ? aa : 2;
+                bilinear = bi != 0;
+            }
+            if (n >= 3) {
+                wide = wi != 0;
+            }
+            if (n >= 4) {
+                perspective = pe != 0;
+            }
+            fclose(g);
+        }
+        aaMode = aaWanted;
+        aaX = aaMode == 4 ? 2 : 1;
+        aaY = aaMode == 1 ? 1 : 2;
+        N3dsTrace("gpu: aa %d, bilinear %d, wide %d, perspective %d", aaMode, bilinear, wide, perspective);
+    }
+    if (hudBottom) {
+        /* the bottom screen is the GPU's from now on: the text console (main_3ds.c) writes elsewhere, and the screen
+           takes the top's format (RGB565 showed rotated on hardware there) */
+        static PrintConsole quiet;
+        static u16 quietPixels[320 * 240];
+        PrintConsole *was = consoleSelect(&quiet);
+        quiet = *was;
+        quiet.frameBuffer = quietPixels;
+        gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
+        gfxSetDoubleBuffering(GFX_BOTTOM, true);
+    }
     for (int i = 0; i < SLOTS; i++) {
         vbos[i] = linearAlloc(sizeof(HwVertex) * VERTS_MAX);
     }
@@ -845,16 +1213,17 @@ void GpuTriangles(const GpuDrawState *s, const GpuVertex *v, int count)
     }
     double t0 = Now();
     int rect[4];
-    if (!ScreenRect(areaBuffer, areaX0, areaY0, areaX1 - areaX0, areaY1 - areaY0, rect)) {
+    if (!(hudBottom && psxHudLayer ? ScreenRect : ScreenRectWide)(areaBuffer, areaX0, areaY0, areaX1 - areaX0,
+                                                                  areaY1 - areaY0, rect)) {
         return;
     }
     int semi = s->semi < 0 ? 255 : s->semi == 4 ? 0 : s->semi;
     int kind = !s->textured ? KIND_FLAT : s->raw ? KIND_RAW : KIND_TEXTURED;
     C3D_Tex *tex = NULL, *tex2 = NULL;
     int twoPass = 0;
-    int bu = 0, bv = 0, size = 256;
+    int bu = 0, bv = 0, size = 256, cls = 0;
     if (s->textured) {
-        int cls = BlockOf(v, count, &bu, &bv);
+        cls = BlockOf(v, count, &bu, &bv);
         size = 16 << cls;
         if (semi != 255) {
             twoPass = 1;
@@ -868,17 +1237,64 @@ void GpuTriangles(const GpuDrawState *s, const GpuVertex *v, int count)
         }
     }
     float scale = 1.0f / (float)size;
-    Cmd *c = Begin(areaBuffer, kind, s->textured && !twoPass ? 255 : semi, twoPass, tex, tex2, rect, (uint32_t)count);
+    if (psxHudUpscaled && hudBottom && s->textured && !twoPass && cls <= 2) {
+        /* the bottom screen's weapon: its texels upscaled three times, drawn one to one */
+        C3D_Tex *up = UpscaledFor(s, cls, bu, bv);
+        if (up) {
+            tex = up;
+            scale = 3.0f / 256.0f;
+        }
+    }
+    float centre = 0.0f;
+    recordFilter = bilinear && s->textured && !psxHudPacket && count >= 3 && !OneToOne(v);
+    if (recordFilter) {
+        centre = 0.5f;   /* (the corners' coordinates on texel centres: no texels beyond them blended in) */
+    }
+    int layer = areaBuffer;
+    if (psxHudKeptTop && PortScreenMargin()) {
+        putShift = (float)WIDE_MARGIN;   /* (the speedometer: the wide picture's corner, as the console's) */
+    }
+    if (hudBottom && psxHudLayer) {
+        /* a race HUD packet: the bottom screen's, the console's 320 columns across it */
+        layer = HUD(areaBuffer);
+        rect[0] -= LEFT, rect[2] -= LEFT;
+        putHud = 1;
+    }
+    Cmd *c = Begin(layer, kind, s->textured && !twoPass ? 255 : semi, twoPass, tex, tex2, rect, (uint32_t)count);
     if (!c) {
+        putHud = 0;
+        putShift = 0.0f;
+        recordFilter = 0;
         return;
     }
     const Buffer *b = &buffers[areaBuffer];
+    GpuVertex wideV[3];
+    if (!s->textured && layer == areaBuffer && !psxHudKeptTop && count == 3 && PortScreenMargin() && PsxRaceFrame()) {
+        /* widescreen: an untextured triangle across the console's whole width (a flash of the picture, a fill) goes
+           across the sides too */
+        float lo = (float)b->x, hi = (float)(b->x + 320);
+        int edge = 1, atLo = 0, atHi = 0;
+        for (int k = 0; k < 3; k++) {
+            edge &= v[k].x == lo || v[k].x == hi;
+            atLo |= v[k].x == lo, atHi |= v[k].x == hi;
+        }
+        if (edge && atLo && atHi) {
+            for (int k = 0; k < 3; k++) {
+                wideV[k] = v[k];
+                wideV[k].x += v[k].x == lo ? -(float)WIDE_MARGIN : (float)WIDE_MARGIN;
+            }
+            v = wideV;
+        }
+    }
     for (int i = 0; i + 3 <= count; i += 3) {
         for (int k = 0; k < 3; k++) {
-            Put(b, &v[i + k], (v[i + k].u - (float)bu) * scale, (v[i + k].v - (float)bv) * scale);   /* (t 0: the texture's first row, stored last) */
+            Put(b, &v[i + k], (v[i + k].u - (float)bu + centre) * scale, (v[i + k].v - (float)bv + centre) * scale);   /* (t 0: the texture's first row, stored last) */
         }
         c->count += 3;
     }
+    putHud = 0;
+    putShift = 0.0f;
+    recordFilter = 0;
     n3dsTimeGpu += Now() - t0;
 }
 
@@ -1010,9 +1426,52 @@ void GpuPresent(int x, int y, int w, int h)
         }
         if (tested) slider = testSlider;
     }
+    {
+        /* a tap on the bottom screen's upper half (the music panel has the lower right): left bilinear on/off, right the
+           next anti-aliasing */
+        static int touching;
+        int now = (hidKeysHeld() & KEY_TOUCH) != 0;
+        touchPosition tp;
+        if (now) {
+            hidTouchRead(&tp);
+        }
+        if (now && !touching && tp.py < 120) {
+            if (tp.px < 107) {
+                bilinear = !bilinear;
+                InvalidateAll();
+            } else if (tp.px < 213) {
+                perspective = !perspective;
+            } else {
+                aaWanted = aaWanted == 1 ? 2 : aaWanted == 2 ? 4 : 1;
+            }
+            SaveGfx();
+        }
+        touching = now;
+    }
     float eye = slider > 0.0f ? slider * STEREO_PIXELS : 0.0f;
     static float lastEye;
-    gtePrecision = eye != 0.0f;
+    gtePrecision = eye != 0.0f || perspective;
+    if (wide && cmdsLen) {
+        /* widescreen outside races (menus, loading): the 4:3 picture, the sides black. A menu's panels that slide
+           out to the edges (the track selection's) drew over them in a race-wide frame before, and the menus never
+           clear there: what they left stayed. */
+        extern int PsxRaceFrame(void);
+        if (!PsxRaceFrame()) {
+            unsigned drawn = 0;
+            for (int i = 0; i < cmdsLen; i++) {
+                if (cmds[i].buffer < BUFFERS_MAX) {
+                    drawn |= 1u << cmds[i].buffer;
+                }
+            }
+            for (int i = 0; i < buffersLen; i++) {
+                if ((drawn >> i) & 1) {
+                    int left[4] = {LEFT - WIDE_MARGIN, 0, LEFT, 240}, right[4] = {LEFT + 320, 0, LEFT + 320 + WIDE_MARGIN, 240};
+                    ClearRect(i, left, 0, 0, 0);
+                    ClearRect(i, right, 0, 0, 0);
+                }
+            }
+        }
+    }
     if (cmdsLen || shown != lastShown || eye != lastEye) {
         double t0 = Now();
         Submit(shown, eye);

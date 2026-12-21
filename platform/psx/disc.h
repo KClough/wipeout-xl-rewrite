@@ -36,6 +36,9 @@ const DiscTrack *DiscTrackInfo(const Disc *disc, int index);
 int32_t DiscLeadOut(const Disc *disc);
 /* The 2352 raw bytes of a sector, or NULL outside the image. */
 const uint8_t *DiscRawSector(const Disc *disc, int32_t lba);
+#ifdef __3DS__
+const uint8_t *DiscAudioSector(const Disc *disc, int32_t lba); /* a music sector, read ahead (disc.c) */
+#endif
 #ifdef __EMSCRIPTEN__
 /* Audio must not suspend the SPU for a network read. A cold streamed sector
    starts a background fetch and sets pending; retry without consuming it. */

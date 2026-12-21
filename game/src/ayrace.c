@@ -69,6 +69,12 @@ void SetInGameCDTrack(signed char *bcd, struct WipeCdStatus *position, ConfigDat
     *bcd = ((position->time >> 4) * 10) + (position->time & 0xF);
     CdControlB(0x11, 0, (u_char *)position);
     mode = trackInfo->cdTrack;
+#ifdef __3DS__
+    {
+        extern int portMusicOverride; /* Port: the bottom screen's buttons chose another track for this race (hud.c) */
+        if (portMusicOverride && mode != 1) mode = portMusicOverride;
+    }
+#endif
     if (mode == 1) {
         trackNumber = ((position->track >> 4) * 10) + (position->track & 0xF);
         if (trackNumber != cdMusicTrack) {

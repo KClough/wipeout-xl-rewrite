@@ -1911,6 +1911,27 @@ void DrawWeaponIcons(POLY_FT4 *icons, Texture **textures, ShipData *ship)
         PcDrawWeaponIcons(ship); /* Port: the PC version's weapon panel (pc/pchud.c) */
         return;
     }
+#ifdef __3DS__
+    {
+        /* Port: on the 3DS's bottom screen (the race HUD's) the weapon is three times the size, on the right (hud.c) */
+        extern int N3dsHudBottom(void);
+        int big = N3dsHudBottom();
+        int x0 = big ? 140 : 0x90, x1 = big ? 140 + 47 * 3 : 0xBF;
+        int y0 = big ? 30 : WEAPON_ICON_TOP, y1 = big ? 30 + 47 * 3 : WEAPON_ICON_BOTTOM;
+        POLY_FT4 *quads[2] = {&icons[CurrentScreen], &weaponIconPrims[CurrentScreen]};
+        for (int q = 0; q < 2; q++) {
+            quads[q]->x0 = x0; quads[q]->y0 = y0;
+            quads[q]->x1 = x1; quads[q]->y1 = y0;
+            quads[q]->x2 = x0; quads[q]->y2 = y1;
+            quads[q]->x3 = x1; quads[q]->y3 = y1;
+        }
+        if (big) {
+            extern void PsxHudUpscale(const void *start, const void *end);
+            PsxHudUpscale(quads[0], quads[0] + 1); /* (their textures drawn upscaled: gpu_3ds.c) */
+            PsxHudUpscale(quads[1], quads[1] + 1);
+        }
+    }
+#endif
     if (ship->weapon != 0) {
         textureIndex = ship->weapon - 1;
         icons[CurrentScreen].u0 = textures[textureIndex]->u0;

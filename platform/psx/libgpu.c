@@ -65,6 +65,13 @@ static uint32_t regionNext = REGION_FIRST;
 
 void PsxLinkRegion(void *start, size_t bytes)
 {
+    int r;
+
+    for (r = 0; r < regionCount; r++) {
+        if ((char *)start >= regions[r].start && (char *)start + bytes <= regions[r].start + regions[r].bytes) {
+            return; /* (inside one already: the 3DS's whole .bss, ResetGraph) */
+        }
+    }
     if (regionCount == (int)(sizeof(regions) / sizeof(regions[0])) || regionNext + bytes / 4 >= LINK_END) {
         fprintf(stderr, "libgpu: no link numbers left for a packet buffer\n");
         abort();
@@ -593,6 +600,15 @@ int ResetGraph(int mode)
 {
     uint32_t word;
 
+#ifdef __3DS__
+    {
+        /* 3DS: every static buffer (the ordering tables, the primitive buffers, the HUD's quads...) links by its
+           offset in .bss, not through the hash table: ClearOTagR's 9792 entries and each AddPrim hashed a pointer
+           into 3 MB of tables every frame (cache misses on the console) */
+        extern char __bss_start__[], __bss_end__[];
+        PsxLinkRegion(__bss_start__, (size_t)(__bss_end__ - __bss_start__));
+    }
+#endif
     ReadPendingTables();
     GpuInit();
     if ((mode & 3) == 0) {
@@ -1643,6 +1659,11 @@ static void EndTableCycle(u_long *head)
 {
     u_long *slow = head, *fast = head, *tail;
 
+#ifdef __3DS__
+    if (!PsxInterpolationOn()) {
+        return; /* 3DS: no interpolation; DrawOTag's walk stops itself at a cycle (DRAW_WALK_LIMIT) */
+    }
+#endif
     while (fast && (fast = NodeAfter(fast)) != NULL) {
         slow = NodeAfter(slow);
         fast = NodeAfter(fast);
@@ -1680,6 +1701,7 @@ static u_long *PacketFrom(u_long *node)
 
 static u_long *hudEntry, *hudTable;
 static int SceneSprite(const u_long *node);
+#define DRAW_WALK_LIMIT 200000 /* 3DS: packets one table draws at most (EndTableCycle is off there) */
 
 /* PacketFrom, noting whether the HUD's part of the table (from hudEntry on) was reached. */
 static u_long *PacketFromNoting(u_long *node, int *inHud)
@@ -1697,11 +1719,32 @@ static u_long *PacketFromNoting(u_long *node, int *inHud)
 }
 
 /* A packet of the table, the HUD's drawn as placed (hudPackets). */
+#ifdef __3DS__
+/* 3DS: a race's HUD packets are drawn on the bottom screen (n3ds/gpu_3ds.c reads psxHudLayer while one is drawn) */
+int psxHudLayer;
+int psxHudPacket; /* any HUD packet (menus' too): 2D, drawn without texture filtering */
+int psxHudUpscaled; /* a packet drawn at 3x its texels (the bottom screen's weapon): its texture upscaled (gpu_3ds.c) */
+int psxHudKeptTop;  /* a race HUD packet kept on the top screen (the speedometer): widescreen moves it to the corner */
+static int HudUpscaled(const u_long *node);
+static int raceTables[2]; /* PsxRaceTables: the frame being built's, the tables drawn's */
+static int RaceTablesDrawn(void);
+static int HudKeptTop(const u_long *node);
+#endif
+
 static void SubmitNode(u_long *node, int inHud)
 {
     hudPackets = inHud && !SceneSprite(node);
+#ifdef __3DS__
+    psxHudLayer = hudPackets && RaceTablesDrawn() && !HudKeptTop(node);
+    psxHudPacket = hudPackets;
+    psxHudUpscaled = psxHudLayer && HudUpscaled(node);
+    psxHudKeptTop = hudPackets && RaceTablesDrawn() && HudKeptTop(node);
+#endif
     Submit((const uint32_t *)(node + 1), (int)(*node >> 24));
     hudPackets = 0;
+#ifdef __3DS__
+    psxHudLayer = psxHudPacket = psxHudUpscaled = psxHudKeptTop = 0;
+#endif
 }
 
 /* On the console DrawOTag returns at once and the DMA reads each packet only
@@ -1935,6 +1978,74 @@ void PortHudInPlace(void)
     inPlace[0] = 1;
 }
 
+#ifdef __3DS__
+/* the frame being built is a race's (PortInfoRaceDrawn) */
+void PsxRaceTables(void)
+{
+    raceTables[0] = 1;
+}
+
+static int RaceTablesDrawn(void)
+{
+    return raceTables[1];
+}
+
+/* the tables being drawn are a race's (gpu_3ds.c: widescreen draws only races over the sides) */
+int PsxRaceFrame(void)
+{
+    return raceTables[1];
+}
+
+/* HUD packets that stay on the top screen (the speedometer and its number): the frame being built's ranges, and
+   those of the tables drawn */
+#define TOP_RANGES 8
+static struct {
+    const char *start, *end;
+} topRanges[2][TOP_RANGES];
+static int topCount[2];
+
+void PsxHudKeepTop(const void *start, const void *end)
+{
+    if (topCount[0] < TOP_RANGES && end > start) {
+        topRanges[0][topCount[0]].start = (const char *)start;
+        topRanges[0][topCount[0]++].end = (const char *)end;
+    }
+}
+
+static struct {
+    const char *start, *end;
+} upRanges[2][TOP_RANGES];
+static int upCount[2];
+
+void PsxHudUpscale(const void *start, const void *end)
+{
+    if (upCount[0] < TOP_RANGES && end > start) {
+        upRanges[0][upCount[0]].start = (const char *)start;
+        upRanges[0][upCount[0]++].end = (const char *)end;
+    }
+}
+
+static int HudUpscaled(const u_long *node)
+{
+    for (int i = 0; i < upCount[1]; i++) {
+        if ((const char *)node >= upRanges[1][i].start && (const char *)node < upRanges[1][i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int HudKeptTop(const u_long *node)
+{
+    for (int i = 0; i < topCount[1]; i++) {
+        if ((const char *)node >= topRanges[1][i].start && (const char *)node < topRanges[1][i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 void PortHudCentred(const void *start, const void *end)
 {
     if (centredCount[0] < CENTRED_RANGES && end > start) {
@@ -2115,6 +2226,16 @@ void PsxUpcomingTables(u_long *table, u_long *second, u_long *hudFirst, DRAWENV 
     centredCount[0] = 0;
     inPlace[1] = inPlace[0];
     inPlace[0] = 0;
+#ifdef __3DS__
+    raceTables[1] = raceTables[0];
+    raceTables[0] = 0;
+    memcpy(topRanges[1], topRanges[0], sizeof(topRanges[0]));
+    topCount[1] = topCount[0];
+    topCount[0] = 0;
+    memcpy(upRanges[1], upRanges[0], sizeof(upRanges[0]));
+    upCount[1] = upCount[0];
+    upCount[0] = 0;
+#endif
     if (loadingPending) {
         loadingTable = table;
         loadingPending = 0;
@@ -2386,7 +2507,16 @@ void DrawOTag(u_long *p)
         pending[pendingCount].table = p;
         pending[pendingCount].count = 0;
     }
+#ifdef __3DS__
+    int walked = 0;
+#endif
     for (node = PacketFromNoting(p, &inHud); node; node = PacketFromNoting(NodeAfter(node), &inHud)) {
+#ifdef __3DS__
+        if (++walked > DRAW_WALK_LIMIT) {
+            fprintf(stderr, "libgpu: ordering table does not end (a cycle?): stopped\n");
+            break;
+        }
+#endif
         SubmitNode(node, inHud);
         if (tracing) {
             if (pending[pendingCount].count + 2 > pending[pendingCount].capacity) {

@@ -171,6 +171,22 @@ static const struct { u32 key; uint16_t button; } padMap[] = {
 u32 n3dsTestKeys(void);
 double n3dsTimeDisc;   /* the test harness's scripted buttons (test_3ds.c) */
 
+/* the race frame's stages (racectrl.c PROF): the time since the last mark goes to the stage it began */
+#define PROF_SLOTS 8
+static double profTime[PROF_SLOTS];
+double n3dsTimePace;   /* seconds Pace slept (libetc.c): ahead of the fields */
+static int profSlot = -1;
+static u64 profLast;
+void N3dsProf(int slot)
+{
+    u64 now = svcGetSystemTick();
+    if (profSlot >= 0) {
+        profTime[profSlot] += (double)(now - profLast) / SYSCLOCK_ARM11;
+    }
+    profSlot = slot;
+    profLast = now;
+}
+
 void N3dsPollInput(void)
 {
     PadState state;
@@ -222,6 +238,15 @@ int PortPumpEvents(void)
         N3dsTrace("pump %u: 60 fields in %.0f ms, %u new pictures; ot %.0f ms (raster %.0f), present %.0f ms, disc %.0f ms, render %.0f ms",
                   calls, (now - last) * 1000, n3dsCopies, n3dsTimeOt * 1000, n3dsTimeGpu * 1000, n3dsTimePresent * 1000, n3dsTimeDisc * 1000, n3dsTimeRender * 1000);
         n3dsTimeGpu = n3dsTimePresent = n3dsTimeDisc = n3dsTimeOt = n3dsTimeRender = 0;
+        if (profSlot >= 0) {
+            extern double n3dsTimeWaitRender, n3dsTimePace;
+            N3dsTrace("waits ms: render thread %.0f, pace %.0f", n3dsTimeWaitRender * 1000, n3dsTimePace * 1000);
+            n3dsTimeWaitRender = n3dsTimePace = 0;
+            N3dsTrace("race ms: misc %.0f, update %.0f, hud %.0f, track %.0f, ships %.0f, scenery %.0f, effects %.0f, swap %.0f",
+                      profTime[0] * 1000, profTime[1] * 1000, profTime[2] * 1000, profTime[3] * 1000, profTime[4] * 1000,
+                      profTime[5] * 1000, profTime[6] * 1000, profTime[7] * 1000);
+            memset(profTime, 0, sizeof(profTime));
+        }
         n3dsCopies = 0;
         last = now;
     }

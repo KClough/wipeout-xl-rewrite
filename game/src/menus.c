@@ -6259,6 +6259,9 @@ void ShowLoadMessage(void)
         ClearOTagR(OT[CurrentScreen], 0x2000);
         ClearOTagR(OT2[CurrentScreen], 0x640);
         quadIndex = CurrentScreen * 0x12C;
+#ifdef __3DS__
+        { extern void N3dsBottomColour(unsigned int rgba); N3dsBottomColour(0x00002EFF); } /* Port: the fill's blue below too */
+#endif
         CentreText(loadMessage, 0, PAL_TEXT_Y(0x80), 0x10, 0);
         AddPrim(OT[CurrentScreen], fills[CurrentScreen]);
         PortWideLoadScreen(); /* Port: widescreen shows the loading screen wide */
@@ -6280,6 +6283,9 @@ void InitRaceLoad(void)
         ClearOTagR(OT[CurrentScreen], 0x2000);
         ClearOTagR(OT2[CurrentScreen], 0x640);
         quadIndex = CurrentScreen * 0x12C;
+#ifdef __3DS__
+        { extern void N3dsBottomColour(unsigned int rgba); N3dsBottomColour(0x00002EFF); } /* Port: the fill's blue below too */
+#endif
         DisplayTexture(textureTable[6 + menuTextures], 0x19, 0x26, loadPolys0);
         DisplayTexture(textureTable[6 + (menuTextures + 2)], 0x28, 0xBE, loadPolys1);
         AddPrim(OT[CurrentScreen], fills[CurrentScreen]);

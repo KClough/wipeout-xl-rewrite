@@ -137,6 +137,10 @@ static void Pace(void)
             pictureCost = (pictureCost * 7 + (SDL_GetTicksNS() - now)) / 8;
         }
     } else if (due > now) {
+#ifdef __3DS__
+        extern double n3dsTimePace;
+        n3dsTimePace += (double)(due - now) / 1e9;
+#endif
         SDL_DelayPrecise(due - now);
     } else if (now - due > 250000000ull) {
         /* far behind (the host stalled): don't rush to catch up */

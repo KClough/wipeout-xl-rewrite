@@ -520,7 +520,13 @@ static void BindSpriteCorner(short *corner, const GtePrecise *centre, int x, int
     uint32_t handle;
 
     GteKeyNext(0, GteKeyMix(centre->key, (uint64_t)k + 1));
+#ifdef __3DS__
+    /* Port: the 3DS (no depth buffer) gives the corners the vertex's depth: its stereo moves each corner by its
+       depth, and without one the billboard sat on the screen's plane, standing out in front of what was nearer */
+    handle = GteRecordProjection(*(u_int *)corner, centre->x + (float)dx, centre->y + (float)dy, centre->z, 1.0f);
+#else
     handle = GteRecordProjection(*(u_int *)corner, centre->x + (float)dx, centre->y + (float)dy, 0.0f, 1.0f);
+#endif
     GteRecordView(handle, centre->view[0] + dx * scale, centre->view[1] + dy * scale, centre->view[2]);
     GteBindPrecise(corner, handle);
 }

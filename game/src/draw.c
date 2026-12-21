@@ -41,6 +41,8 @@ char TrackDirection(TrackCamera *camera)
 }
 
 
+#define LANDSCAPE_SECTIONS_BEHIND 3 /* Port: widescreen (below) */
+
 void DrawLandscape(ShipData *playerShip, TrackCamera *camera)
 {
     short         i;
@@ -78,7 +80,14 @@ void DrawLandscape(ShipData *playerShip, TrackCamera *camera)
         minDistance = 0;
     }
 
+    /* Port: widescreen also draws the objects of the sections just before the camera's: each section lists what the
+       console's 4:3 view sees from it, so scenery passing beside the camera (a pillar, pipes on a wall) was dropped
+       from the wide picture's sides while still in it. The cone test below decides as before. */
+    short drawnIndex[256];
+    int   drawnCount = 0, pass, passes = PortScreenMargin() ? 1 + LANDSCAPE_SECTIONS_BEHIND : 1;
+
     section = camera->section;
+    for (pass = 0; pass < passes; pass++, section = PrevIndexSection(section)) {
     if (section->objectCount > 0) {
         centre.vx = 0;
         centre.vy = 0;
@@ -87,6 +96,13 @@ void DrawLandscape(ShipData *playerShip, TrackCamera *camera)
             roll = playerShip->roll;
         }
         for (i = section->objectCount - 1; i >= 0; i--) {
+            if (passes > 1) {
+                int k, seen = 0;
+
+                for (k = 0; k < drawnCount && !seen; k++) seen = drawnIndex[k] == section->objects[i];
+                if (seen) continue;
+                if (drawnCount < 256) drawnIndex[drawnCount++] = section->objects[i];
+            }
             object = trackObjects[section->objects[i]];
             object->skeleton->update = 1;
             SetSkeletonTransform(object->skeleton);
@@ -99,12 +115,14 @@ void DrawLandscape(ShipData *playerShip, TrackCamera *camera)
                 result.vx = (result.vx * 160) / result.vz;
                 result.vy = (result.vy * 160) / result.vz;
                 extent = (extent * 160) / result.vz;
-                if ((result.vx >= -(extent + 160)) && (result.vx <= (extent + 160)) &&
+                /* Port: widescreen's sides too (PortScreenMargin): scenery there was left out before reaching them */
+                if ((result.vx >= -(extent + 160 + PortScreenMargin())) && (result.vx <= (extent + 160 + PortScreenMargin())) &&
                     (result.vy >= -(extent + 120)) && (result.vy <= (extent + 120))) {
                     AsmDrawObject(object, camera->camPos, roll);
                 }
             }
         }
+    }
     }
     waveIndex++;
 }

@@ -57,6 +57,7 @@ EM_JS(int, WebDiscRequest, (int file, size_t offset, size_t count), {
 #include <3ds/synchronization.h>
 #include <3ds/svc.h>
 #include <3ds/os.h>
+#include <3ds/thread.h>
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1051,6 +1052,117 @@ const uint8_t *DiscRawSector(const Disc *disc, int32_t lba)
     }
     return NULL;
 }
+
+#ifdef __3DS__
+/* The 3DS: the music (CD audio sectors) read ahead by a thread of its own, into a ring the audio thread copies
+   from. It read each sector from the SD card when the audio thread wanted it, inside the sound's lock: a card
+   that took a second to answer (they do, now and then) held the lock that long, and the game stopped with it
+   (a one-second stutter in a race). A sector not read yet (a new track's first: the ring starts again there) is
+   silent; the ring is 6.8 seconds of music. */
+#define AUDIO_RING 512
+#define AUDIO_CHUNK 32
+static uint8_t (*audioRing)[DISC_RAW_SECTOR];
+static uint8_t *audioChunk;
+static const DiscFile *volatile audioFile;
+static volatile int32_t audioBase;    /* the file sector the ring was started at */
+static volatile int32_t audioFilled;  /* sectors read from audioBase on */
+static volatile int32_t audioWant;    /* the sector last taken */
+static volatile uint32_t audioGeneration;
+static LightEvent audioWork;
+static LightLock audioState;          /* a restart (audio thread) against a chunk's commit (reader) */
+static Thread audioReader;
+
+static void AudioReaderMain(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        LightEvent_Wait(&audioWork);
+        for (;;) {
+            uint32_t generation = audioGeneration;
+            const DiscFile *f = audioFile;
+            int32_t next = audioBase + audioFilled, count = AUDIO_CHUNK;
+
+            if (!f || next - audioWant >= AUDIO_RING - AUDIO_CHUNK) {
+                break;   /* (nothing asked, or the ring is full: until the audio thread takes more) */
+            }
+            if (next + count > f->sectors) {
+                count = f->sectors - next;
+            }
+            if (count <= 0 || !disc_read(f, f->offset + (size_t)next * (size_t)f->stride, audioChunk,
+                                         (size_t)count * DISC_RAW_SECTOR)) {
+                break;
+            }
+            if (generation != audioGeneration) {
+                continue;   /* (started again elsewhere meanwhile) */
+            }
+            LightLock_Lock(&audioState);
+            if (generation == audioGeneration) {
+                for (int k = 0; k < count; k++) {
+                    memcpy(audioRing[(next + k) % AUDIO_RING], audioChunk + (size_t)k * DISC_RAW_SECTOR,
+                           DISC_RAW_SECTOR);
+                }
+                __sync_synchronize();
+                audioFilled += count;
+            }
+            LightLock_Unlock(&audioState);
+        }
+    }
+}
+
+const uint8_t *DiscAudioSector(const Disc *disc, int32_t lba)
+{
+    static const uint8_t silence[DISC_RAW_SECTOR];
+    int i;
+
+    for (i = disc->fileCount - 1; i >= 0; i--) {
+        const DiscFile *f = &disc->files[i];
+
+        if (lba >= f->start) {
+            int32_t sector = FileSector(disc, i, lba);
+
+            if (sector < 0 || f->cooked || f->stride != DISC_RAW_SECTOR || (f->tail && sector == f->sectors - 1)) {
+                return DiscRawSector(disc, lba);   /* (the rare cases, read as before) */
+            }
+            if (!audioReader) {
+                audioRing = malloc((size_t)AUDIO_RING * DISC_RAW_SECTOR);
+                audioChunk = malloc((size_t)AUDIO_CHUNK * DISC_RAW_SECTOR);
+                if (!audioRing || !audioChunk) {
+                    return DiscRawSector(disc, lba);
+                }
+                LightEvent_Init(&audioWork, RESET_ONESHOT);
+                LightLock_Init(&audioState);
+                /* (mostly waiting on the card: on the game's core, ahead of it, it takes little) */
+                audioReader = threadCreate(AudioReaderMain, NULL, 16 * 1024, 0x2F, 0, true);
+                if (!audioReader) {
+                    return DiscRawSector(disc, lba);
+                }
+            }
+            if (f == audioFile && sector >= audioBase && sector < audioBase + audioFilled &&
+                sector >= audioBase + audioFilled - (AUDIO_RING - AUDIO_CHUNK)) {
+                audioWant = sector;
+                if (audioBase + audioFilled - sector < AUDIO_RING / 2) {
+                    LightEvent_Signal(&audioWork);
+                }
+                return audioRing[sector % AUDIO_RING];
+            }
+            if (f != audioFile || sector < audioBase || sector >= audioBase + audioFilled + AUDIO_CHUNK) {
+                /* a new place (a track begins, a seek): the ring starts again there */
+                LightLock_Lock(&audioState);
+                audioGeneration++;
+                audioFilled = 0;
+                audioWant = sector;
+                audioBase = sector;
+                audioFile = f;
+                __sync_synchronize();
+                LightLock_Unlock(&audioState);
+            }
+            LightEvent_Signal(&audioWork);
+            return silence;   /* (not read yet: a moment of silence, not a wait on the card) */
+        }
+    }
+    return DiscRawSector(disc, lba);
+}
+#endif
 
 #ifdef __EMSCRIPTEN__
 const uint8_t *DiscPollAudioSector(const Disc *disc, int32_t lba, bool *pending)

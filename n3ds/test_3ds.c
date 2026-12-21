@@ -11,7 +11,7 @@
 #define TEST_DIR "sdmc:/3ds/wipeoutxl/test/"
 #define EVENTS_MAX 512
 
-typedef struct { uint32_t frame, hold; u32 key; int kind; } Event;   /* kind 0 key, 1 shot, 2 quit */
+typedef struct { uint32_t frame, hold; u32 key; int kind; } Event;   /* kind 0 key, 1 shot, 2 quit, 3 touch (key: x << 16 | y) */
 static Event events[EVENTS_MAX];
 static int eventsLen, testOn, testInitDone;
 static uint32_t frame;
@@ -51,7 +51,10 @@ static void TestInit(void)
         *e = (Event){at, hold, 0, -1};
         if (!strcmp(word, "shot")) e->kind = 1;
         else if (!strcmp(word, "quit")) e->kind = 2;
-        else {
+        else if (!strncmp(word, "TOUCH:", 6)) {
+            unsigned tx, ty;
+            if (sscanf(word + 6, "%u,%u", &tx, &ty) == 2) { e->kind = 3; e->key = tx << 16 | ty; }
+        } else {
             for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
                 if (!strcmp(word, names[i].name)) { e->kind = 0; e->key = names[i].key; }
             }
@@ -108,12 +111,52 @@ u32 n3dsTestKeys(void)
     return keys;
 }
 
+/* test runs: a touch of the bottom screen held now (script "TOUCH:x,y") */
+int n3dsTestTouch(int *x, int *y)
+{
+    for (int i = 0; i < eventsLen; i++) {
+        if (events[i].kind == 3 && frame >= events[i].frame && frame < events[i].frame + events[i].hold) {
+            *x = (int)(events[i].key >> 16), *y = (int)(events[i].key & 0xFFFF);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void ScreenshotSide(gfx3dSide_t side, const char *suffix);
 static void Screenshot(void)
 {
     ScreenshotSide(GFX_LEFT, "");
     if (gfxIs3D()) {
         ScreenshotSide(GFX_RIGHT, "_r");
+    }
+    {
+        /* the bottom screen (the race HUD), when it has the top's format */
+        u16 fw, fh;
+        u8 *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &fw, &fh);
+        char name[96];
+        static u8 row[320 * 3];
+        FILE *f;
+
+        if (gfxGetScreenFormat(GFX_BOTTOM) != GSP_BGR8_OES) {
+            return;
+        }
+        snprintf(name, sizeof(name), TEST_DIR "shot_%05lu_b.ppm", (unsigned long)frame);
+        f = fopen(name, "wb");
+        if (!f) {
+            return;
+        }
+        fprintf(f, "P6\n320 240\n255\n");
+        for (int y = 0; y < 240; y++) {
+            for (int x = 0; x < 320; x++) {
+                u8 *p = fb + (x * 240 + (239 - y)) * 3;   /* BGR8 */
+                row[x * 3 + 0] = p[2];
+                row[x * 3 + 1] = p[1];
+                row[x * 3 + 2] = p[0];
+            }
+            fwrite(row, 1, sizeof(row), f);
+        }
+        fclose(f);
     }
 }
 

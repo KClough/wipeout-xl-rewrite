@@ -176,6 +176,9 @@ void InGameReset(struct PauseMenu *pause, ConfigData *game, struct InGameMenu *p
                             if (GetMenuKey(MENU_KEY_LEFT)) {
                                 PlayNote(8, 255, 15, 15, 256);
                                 game->cdTrack--;
+#ifdef __3DS__
+                                { extern int portMusicOverride; portMusicOverride = 0; } /* Port: the setting plays again (hud.c) */
+#endif
                                 trackNameScroll = 480;
                                 if (game->cdTrack <= 0) game->cdTrack = cdMusicCount;
                                 if (game->cdTrack != 1) {
@@ -191,6 +194,9 @@ void InGameReset(struct PauseMenu *pause, ConfigData *game, struct InGameMenu *p
                             } else if (GetMenuKey(MENU_KEY_RIGHT)) {
                                 PlayNote(8, 255, 15, 15, 256);
                                 game->cdTrack++;
+#ifdef __3DS__
+                                { extern int portMusicOverride; portMusicOverride = 0; } /* Port: the setting plays again (hud.c) */
+#endif
                                 trackNameScroll = 480;
                                 if (game->cdTrack > cdMusicCount) game->cdTrack = 1;
                                 if (game->cdTrack != 1) {

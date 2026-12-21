@@ -276,6 +276,14 @@ music_done:
             if (menuRequested == 0) {
                 while (1) {
                     titleFrames += 1;
+#ifdef __3DS__
+                    {
+                        extern void N3dsBottomColour(unsigned int rgba);
+                        extern void N3dsTitleSeen(void);
+                        N3dsBottomColour(0x000000FF); /* Port: black under the title picture */
+                        N3dsTitleSeen(); /* (black before it, from the start) */
+                    }
+#endif
                     buildFixedPad(padBuf1);
                     ClearOTagR(OT[CurrentScreen], 0x2000);
                     ClearOTagR(OT2[CurrentScreen], 0x640);

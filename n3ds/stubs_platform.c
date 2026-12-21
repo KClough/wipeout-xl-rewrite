@@ -71,7 +71,6 @@ int PortPcLoadPicture(const char *name, int firstPage) { return 0; }
 void PortRaceControls(int steering, const unsigned short *bindings) { }
 void PortRecordVcount(int value) { }
 int PortSaturnDisc(void) { return 0; }
-int PortScreenMargin(void) { return 0; }
 void PortScriptFixedPad(unsigned char *packet) { }
 void PortScriptGamePad(unsigned char *packet) { }
 void PortScriptWrites(void *ship, void *config, int owner) { }

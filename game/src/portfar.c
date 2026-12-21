@@ -57,10 +57,21 @@ static struct {
 } objectMarks[MARK_SLOTS];
 static int enabled = -1;
 
+/* Port: without the far view, widescreen still needs the track faces beside the camera that the game leaves out
+   (a corner too near it: AsmTrackMed/Hi): the 4:3 picture never showed them, the wide one's sides do (holes in
+   the walls at the left and right). NearOnly draws just those: the track sections about the camera, nothing else
+   of the far view. */
+#define NEAR_ONLY_BEHIND 2   /* sections before the camera's, and after it, drawn by NearOnly */
+#define NEAR_ONLY_AHEAD 4
+static int NearOnly(void)
+{
+    return !PortFarViewEnabled() && PortScreenMargin() > 0;
+}
+
 /* Live: the debug console turns it on and off. */
 static int Enabled(void)
 {
-    int on = PortFarViewEnabled();
+    int on = PortFarViewEnabled() || NearOnly();
 
     if (on && enabled < 0) {
         enabled = 1;
@@ -292,7 +303,9 @@ static void BeginFarFrame(void)
     if (arenaFrame[screen] != now) {
         arenaFrame[screen] = now;
         arenaUsed[screen] = 0;
-        ClearOTagR(farTable[screen], FAR_BUCKETS);
+        if (!NearOnly()) {
+            ClearOTagR(farTable[screen], FAR_BUCKETS); /* (NearOnly: none; its faces go in the game's table) */
+        }
     }
 }
 
@@ -303,6 +316,11 @@ u_long *PortFarSlot(int entry, double depth)
     BeginFarFrame();
     if (entry >= 0 && entry < FAR_ENTRY) {
         return OT[CurrentScreen] + entry;
+    }
+    if (NearOnly()) {
+        /* the faces about the camera are in the game's table: the far table (16384 entries linked into every
+           frame, each walked by DrawOTag) is the far view's alone */
+        return OT[CurrentScreen] + (entry < 0 ? 0 : FAR_ENTRY - 1);
     }
     /* bucket 0 is the table's tail, which PortFarDraw links back into the game's table (AddPrims rewrites
        its link): whatever was put there would be cut off */
@@ -399,6 +417,20 @@ static void DrawFarTrack(TrackCamera *camera)
 
     CameraView(camera, &view);
     start = arena[CurrentScreen] + arenaUsed[CurrentScreen]; /* (the track's packets, for the shadows: libgpu.c) */
+    if (NearOnly()) {
+        /* only the sections about the camera: no walk over the whole track */
+        TrackSection *section = camera->section;
+
+        for (i = 0; i < NEAR_ONLY_BEHIND; i++) {
+            section = PrevIndexSection(section);
+        }
+        for (i = 0; i < NEAR_ONLY_BEHIND + 1 + NEAR_ONLY_AHEAD; i++) {
+            PortTrackFar(section, &view);
+            section = NextIndexSection(section);
+        }
+        PortTrackPackets(start, arena[CurrentScreen] + arenaUsed[CurrentScreen]);
+        return;
+    }
     for (i = 0; i < track->sectionCount; i++) {
         TrackSection *section = track->sections + i;
         double c[3];
@@ -724,6 +756,10 @@ void PortFarDraw(TrackCamera *camera, ShipData *ships, Object **shipShapes)
     BeginFarFrame();
     farShips = 0;
     DrawFarTrack(camera);
+    if (NearOnly()) {
+        frame++;
+        return;
+    }
     DrawFarScenery();
     DrawFarShips(ships, shipShapes);
     DrawFarShadows(camera, ships);
@@ -736,7 +772,7 @@ void PortFarObject(Object *object)
     PortView view;
     int      complete;
 
-    if (!Enabled() || !track) {
+    if (!Enabled() || NearOnly() || !track) {
         return;
     }
     PortFarObjectDrawn(object, &complete);

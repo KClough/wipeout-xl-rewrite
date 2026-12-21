@@ -1,5 +1,9 @@
 # Wipeout XL / 2097
 
+> **This fork adds a work-in-progress New Nintendo 3DS port with stereoscopic 3D** (branch `n3ds`): see
+> [n3ds/README.md](n3ds/README.md) for building and running it. The rewrite is the work of
+> [Yash-Singh1/wipeout-xl-rewrite](https://github.com/Yash-Singh1/wipeout-xl-rewrite); everything below is their README.
+
 This project is a rewrite of Wipeout XL / 2097 inspired by [wipeout-rewrite](https://github.com/phoboslab/wipeout-rewrite). It is based off a [decompilation](https://github.com/Yash-Singh1/wipeout-xl-decomp) of the PS1 version of Wipeout XL & 2097 and another partial decompilation of the PC release.
 
 The goal of this project is to keep the original behavior as much as possible while also upgrading the game with more capabilities. Here is a rough list of the changes in this game compared with the original PS1 version:

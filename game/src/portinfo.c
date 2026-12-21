@@ -16,6 +16,12 @@ static uint64_t raceFrame; /* the game frame the race was last drawn in, + 1 (0:
 void PortInfoRaceDrawn(void)
 {
     raceFrame = PortGameFrames() + 1;
+#ifdef __3DS__
+    {
+        extern void PsxRaceTables(void);
+        PsxRaceTables(); /* Port: the 3DS draws the race's HUD on the bottom screen */
+    }
+#endif
 }
 
 static const char *RaceTypeName(void)

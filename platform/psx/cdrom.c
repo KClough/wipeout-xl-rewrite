@@ -451,6 +451,8 @@ static void play_sample(CdDrive *cd, int16_t out[2])
             return;
         }
         cd->audioRetryAt = 0;
+#elif defined(__3DS__)
+        cd->sector = track && track->audio ? DiscAudioSector(cd->disc, cd->pos) : NULL;
 #else
         cd->sector = track && track->audio ? DiscRawSector(cd->disc, cd->pos) : NULL;
 #endif
