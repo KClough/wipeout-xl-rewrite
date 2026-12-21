@@ -49,3 +49,7 @@ perspective-correct textures (0 or 1). **Widescreen is off by default**; for eve
 ```
 
 An empty file named `hudtop` in the same folder keeps the race display on the top screen.
+
+## License
+
+The code written for the 3DS port is under the [MIT license](LICENSE). The rewrite it is built on has no license.
