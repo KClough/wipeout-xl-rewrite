@@ -276,6 +276,14 @@ music_done:
             if (menuRequested == 0) {
                 while (1) {
                     titleFrames += 1;
+#ifdef PORT_DUAL_SCREEN
+                    {
+                        extern void PortBottomColour(unsigned int rgba);
+                        extern void PortTitleSeen(void);
+                        PortBottomColour(0x000000FF); /* Port: black under the title picture */
+                        PortTitleSeen(); /* (black before it, from the start) */
+                    }
+#endif
                     buildFixedPad(padBuf1);
                     ClearOTagR(OT[CurrentScreen], 0x2000);
                     ClearOTagR(OT2[CurrentScreen], 0x640);

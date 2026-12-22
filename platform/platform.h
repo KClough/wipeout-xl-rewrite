@@ -30,7 +30,7 @@ extern PortConfig portConfig;
 
 /* video.c: the window and its OpenGL, 3.3 core on the desktop and OpenGL ES 3 on the web (WebGL 2), iOS and
    Android; every shader begins with this line */
-#if defined(__EMSCRIPTEN__) || defined(PORT_MOBILE)
+#if defined(__EMSCRIPTEN__) || defined(PORT_MOBILE) || defined(PORT_GLES)
 #define PORT_GLSL_VERSION "#version 300 es\n"
 #else
 #define PORT_GLSL_VERSION "#version 330 core\n"

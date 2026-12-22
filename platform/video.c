@@ -53,6 +53,376 @@ void PortLog(const char *format, ...)
     }
 }
 
+#ifdef PORT_GLES
+/* The display (by name, e.g. "DSI-2") of a handheld with more than one screen; 0: none of that name */
+static SDL_DisplayID DisplayNamed(const char *wanted, int log)
+{
+    SDL_DisplayID chosen = 0;
+    int count = 0;
+    SDL_DisplayID *displays = SDL_GetDisplays(&count);
+
+    for (int i = 0; displays && i < count; i++) {
+        const char *name = SDL_GetDisplayName(displays[i]);
+        if (log) SDL_Log("display %d: %s", i, name ? name : "?");
+        if (wanted && name && SDL_strstr(name, wanted) && !chosen) chosen = displays[i];
+    }
+    SDL_free(displays);
+    return chosen;
+}
+
+static SDL_Window *WindowOn(SDL_DisplayID display, const char *title, int width, int height, SDL_WindowFlags flags)
+{
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_Window *made;
+
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags);
+    made = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+    return made;
+}
+#endif
+
+#ifdef PORT_DUAL_SCREEN
+/* A second screen (WIPEOUT_BOTTOM_DISPLAY, by name): a full-screen window there, drawn with the game's context, for
+   the race HUD (gpu_renderer.c); its touchscreen (WIPEOUT_TOUCH_DEVICE, an evdev node, or the first touchscreen
+   found) taps the HUD's music buttons (hud.c). */
+#include <fcntl.h>
+#include <linux/input.h>
+#include <unistd.h>
+#include <dirent.h>
+/* The bottom panel is driven directly (KMS), not through a second SDL window: SDL's KMSDRM sets up only its first
+   display under atomic modesetting, and its legacy path (two windows) was slow and showed the picture across both
+   panels. The top stays SDL's one window. Here: three dumb buffers on SDL's own DRM device (it is DRM master),
+   each imported into EGL as a renderbuffer, the HUD drawn into one with the GPU (gpu_renderer.c's PresentBottom,
+   through the window-framebuffer override) and flipped onto the bottom panel's CRTC; no CPU copies. */
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#include <drm/drm_fourcc.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+extern unsigned int portWindowFramebufferOverride; /* render/device_gl.c */
+#define BOTTOM_BUFFERS 3
+static struct {
+    int fd;
+    uint32_t crtc, connector, width, height;
+    struct drm_mode_modeinfo mode;
+    struct {
+        uint32_t handle, pitch, fb;
+        int prime;
+        EGLImageKHR image;
+        GLuint renderbuffer, framebuffer;
+    } buf[BOTTOM_BUFFERS];
+    int next, shown, pending, modeSet, open;
+} bottom = {.fd = -1, .shown = -1, .pending = -1};
+static int touchFd = -1, touchMinX, touchMaxX = 1, touchMinY, touchMaxY = 1, touchSwapXY, touchFlipX, touchFlipY;
+static int touchDown, touchX, touchY, touchTapped, touchTapX, touchTapY, touchTapAge;
+
+static int DrmIoctl(int fd, unsigned long request, void *arg)
+{
+    int r;
+    do r = ioctl(fd, request, arg); while (r == -1 && (errno == EINTR || errno == EAGAIN));
+    return r;
+}
+
+/* the connector named (DSI-1: type DSI, its first), its CRTC (bound now, or a free one), its first mode */
+static int BottomFindOutput(const char *name)
+{
+    static const char *types[] = {"Unknown", "VGA", "DVI-I", "DVI-D", "DVI-A", "Composite", "SVIDEO", "LVDS",
+                                  "Component", "DIN", "DP", "HDMI-A", "HDMI-B", "TV", "eDP", "Virtual", "DSI", "DPI"};
+    struct drm_mode_card_res res = {0};
+    uint32_t connectors[16], crtcs[8], encoders[16];
+    uint32_t usedCrtcs = 0, i;
+    int found = -1;
+
+    if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETRESOURCES, &res)) return 0;
+    if (res.count_connectors > 16 || res.count_crtcs > 8 || res.count_encoders > 16) return 0;
+    res.connector_id_ptr = (uintptr_t)connectors;
+    res.crtc_id_ptr = (uintptr_t)crtcs;
+    res.encoder_id_ptr = (uintptr_t)encoders;
+    res.count_fbs = 0;
+    if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETRESOURCES, &res)) return 0;
+    for (i = 0; i < res.count_connectors; i++) {
+        struct drm_mode_get_connector c = {.connector_id = connectors[i]};
+        char cname[32];
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETCONNECTOR, &c)) continue;
+        SDL_snprintf(cname, sizeof(cname), "%s-%u", c.connector_type < SDL_arraysize(types) ? types[c.connector_type]
+                                                                                         : "?", c.connector_type_id);
+        if (c.encoder_id) {
+            struct drm_mode_get_encoder e = {.encoder_id = c.encoder_id};
+            if (!DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETENCODER, &e) && e.crtc_id) {
+                for (uint32_t k = 0; k < res.count_crtcs; k++)
+                    if (crtcs[k] == e.crtc_id && SDL_strcmp(cname, name)) usedCrtcs |= 1u << k;
+            }
+        }
+        if (SDL_strcmp(cname, name)) continue;
+        struct drm_mode_modeinfo modes[8];
+        uint32_t encs[8];
+        if (c.count_modes == 0 || c.count_modes > 8 || c.count_encoders > 8) continue;
+        c.modes_ptr = (uintptr_t)modes; c.encoders_ptr = (uintptr_t)encs;
+        c.count_props = 0; c.props_ptr = c.prop_values_ptr = 0;
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) || c.connection != 1) continue;
+        bottom.connector = c.connector_id;
+        bottom.mode = modes[0];
+        for (uint32_t m = 0; m < c.count_modes; m++)
+            if (modes[m].type & DRM_MODE_TYPE_PREFERRED) bottom.mode = modes[m];
+        bottom.width = bottom.mode.hdisplay; bottom.height = bottom.mode.vdisplay;
+        /* its CRTC: the encoder's now, else the first its encoders can drive that no other connector holds */
+        for (uint32_t k = 0; k < c.count_encoders && !bottom.crtc; k++) {
+            struct drm_mode_get_encoder e = {.encoder_id = encs[k]};
+            if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETENCODER, &e)) continue;
+            if (c.encoder_id == encs[k] && e.crtc_id) { bottom.crtc = e.crtc_id; break; }
+        }
+        found = (int)i;
+        if (!bottom.crtc) {
+            for (uint32_t k = 0; k < c.count_encoders && !bottom.crtc; k++) {
+                struct drm_mode_get_encoder e = {.encoder_id = encs[k]};
+                if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETENCODER, &e)) continue;
+                for (uint32_t j = 0; j < res.count_crtcs; j++)
+                    if ((e.possible_crtcs & (1u << j)) && !(usedCrtcs & (1u << j))) { bottom.crtc = crtcs[j]; break; }
+            }
+        }
+    }
+    return found >= 0 && bottom.crtc;
+}
+
+static int BottomBuffers(void)
+{
+    PFNEGLCREATEIMAGEKHRPROC createImage = (PFNEGLCREATEIMAGEKHRPROC)SDL_EGL_GetProcAddress("eglCreateImageKHR");
+    PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC storage =
+        (PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC)SDL_GL_GetProcAddress("glEGLImageTargetRenderbufferStorageOES");
+    EGLDisplay display = SDL_EGL_GetCurrentDisplay();
+
+    if (!createImage || !storage || !display) {
+        SDL_Log("bottom screen: no EGL image import (%p %p %p)", (void *)createImage, (void *)storage, display);
+        return 0;
+    }
+    for (int i = 0; i < BOTTOM_BUFFERS; i++) {
+        struct drm_mode_create_dumb create = {.width = bottom.width, .height = bottom.height, .bpp = 32};
+        struct drm_mode_fb_cmd2 fb = {0};
+        struct drm_prime_handle prime = {0};
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_CREATE_DUMB, &create)) { SDL_Log("bottom: create_dumb %d", errno); return 0; }
+        bottom.buf[i].handle = create.handle;
+        bottom.buf[i].pitch = create.pitch;
+        fb.width = bottom.width; fb.height = bottom.height; fb.pixel_format = DRM_FORMAT_XRGB8888;
+        fb.handles[0] = create.handle; fb.pitches[0] = create.pitch;
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_ADDFB2, &fb)) { SDL_Log("bottom: addfb2 %d", errno); return 0; }
+        bottom.buf[i].fb = fb.fb_id;
+        prime.handle = create.handle; prime.flags = DRM_CLOEXEC | DRM_RDWR;
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime)) { SDL_Log("bottom: prime %d", errno); return 0; }
+        bottom.buf[i].prime = prime.fd;
+        /* (cleared first: black until the first HUD) */
+        struct drm_mode_map_dumb map = {.handle = create.handle};
+        if (!DrmIoctl(bottom.fd, DRM_IOCTL_MODE_MAP_DUMB, &map)) {
+            void *p = mmap(NULL, create.size, PROT_WRITE, MAP_SHARED, bottom.fd, map.offset);
+            if (p != MAP_FAILED) { memset(p, 0, create.size); munmap(p, create.size); }
+        }
+        EGLint attrs[] = {EGL_WIDTH, (EGLint)bottom.width, EGL_HEIGHT, (EGLint)bottom.height,
+                          EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_XRGB8888, EGL_DMA_BUF_PLANE0_FD_EXT, prime.fd,
+                          EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0, EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)create.pitch, EGL_NONE};
+        bottom.buf[i].image = createImage(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+        if (bottom.buf[i].image == EGL_NO_IMAGE_KHR) { PFNEGLGETERRORPROC err = (PFNEGLGETERRORPROC)SDL_EGL_GetProcAddress("eglGetError"); SDL_Log("bottom: eglCreateImage 0x%x", err ? err() : 0); return 0; }
+        glGenRenderbuffers(1, &bottom.buf[i].renderbuffer);
+        glBindRenderbuffer(GL_RENDERBUFFER, bottom.buf[i].renderbuffer);
+        storage(GL_RENDERBUFFER, bottom.buf[i].image);
+        glGenFramebuffers(1, &bottom.buf[i].framebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, bottom.buf[i].framebuffer);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, bottom.buf[i].renderbuffer);
+        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status != GL_FRAMEBUFFER_COMPLETE) { SDL_Log("bottom: framebuffer 0x%x", status); return 0; }
+    }
+    return 1;
+}
+
+static void BottomOpen(SDL_WindowFlags flags)
+{
+    const char *name = SDL_getenv("WIPEOUT_BOTTOM_DISPLAY");
+
+    (void)flags;
+    if (!name || !*name) return;
+    bottom.fd = (int)SDL_GetNumberProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_KMSDRM_DRM_FD_NUMBER, -1);
+    if (bottom.fd < 0) { SDL_Log("bottom screen: no DRM device (not KMSDRM?)"); return; }
+    if (!BottomFindOutput(name)) { SDL_Log("bottom screen: %s not found", name); return; }
+    if (!BottomBuffers()) return;
+    bottom.open = 1;
+    SDL_Log("bottom screen: %s, CRTC %u, %ux%u, %d buffers", name, bottom.crtc, bottom.width, bottom.height,
+            BOTTOM_BUFFERS);
+}
+
+/* gpu_renderer.c: whether there is a bottom screen; with width, its next buffer is bound as the window's framebuffer
+   (its size given) for drawing */
+int PortBottomOpen(int *width, int *height)
+{
+    if (!bottom.open) return 0;
+    if (width) {
+        static int offscreen = -1;
+        static GLuint offFb, offRb;
+        if (offscreen < 0) offscreen = SDL_getenv("WIPEOUT_BOTTOM_OFFSCREEN") != NULL; /* (test) */
+        if (offscreen) {
+            if (!offFb) {
+                glGenRenderbuffers(1, &offRb);
+                glBindRenderbuffer(GL_RENDERBUFFER, offRb);
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, (GLsizei)bottom.width, (GLsizei)bottom.height);
+                glGenFramebuffers(1, &offFb);
+                glBindFramebuffer(GL_FRAMEBUFFER, offFb);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, offRb);
+            }
+            portWindowFramebufferOverride = offFb;
+            *width = (int)bottom.width;
+            *height = (int)bottom.height;
+            return 1;
+        }
+        portWindowFramebufferOverride = bottom.buf[bottom.next].framebuffer;
+        *width = (int)bottom.width;
+        *height = (int)bottom.height;
+    }
+    return 1;
+}
+
+/* ... its picture done: flipped onto the bottom CRTC by PortBottomCommit after the top's next swap (which sends
+   the drawing to the GPU: no flush of its own, which cost the top a picture in ten at 60 a second), the window's own
+   framebuffer bound again; the next buffer drawn is one neither shown nor waiting */
+void PortBottomShow(void)
+{
+    int i;
+
+    portWindowFramebufferOverride = 0;
+    bottom.pending = bottom.next;
+    for (i = 1; i <= BOTTOM_BUFFERS; i++) {
+        int b = (bottom.pending + i) % BOTTOM_BUFFERS;
+        if (b != bottom.shown && b != bottom.pending) break;
+    }
+    bottom.next = (bottom.pending + i) % BOTTOM_BUFFERS;
+}
+
+/* gpu_renderer.c, after each top swap: the bottom's waiting picture to the panel at its next refresh (no event: SDL
+   owns the DRM device's events; a flip still busy is tried again after the next swap) */
+void PortBottomCommit(void)
+{
+    int i = bottom.pending;
+
+    if (i < 0) return;
+    if (!bottom.modeSet) {
+        struct drm_mode_crtc crtc = {.crtc_id = bottom.crtc, .fb_id = bottom.buf[i].fb, .mode_valid = 1,
+                                     .set_connectors_ptr = (uintptr_t)&bottom.connector, .count_connectors = 1};
+        crtc.mode = bottom.mode;
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_SETCRTC, &crtc)) {
+            SDL_Log("bottom: setcrtc %d", errno);
+            bottom.pending = -1;
+            return;
+        }
+        bottom.modeSet = 1;
+    } else {
+        static int noFlip = -1;
+        if (noFlip < 0) noFlip = SDL_getenv("WIPEOUT_BOTTOM_NOFLIP") != NULL; /* (test) */
+        if (noFlip) { bottom.pending = -1; return; }
+        struct drm_mode_crtc_page_flip flip = {.crtc_id = bottom.crtc, .fb_id = bottom.buf[i].fb, .flags = 0};
+        if (ioctl(bottom.fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip)) {
+            static int logged;
+            if (errno != EBUSY && logged++ < 10) SDL_Log("bottom: page flip %d", errno);
+            return;
+        }
+    }
+    bottom.shown = i;
+    bottom.pending = -1;
+}
+
+static int TouchscreenNamed(const char *path)
+{
+    unsigned long abs[(ABS_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct input_absinfo info;
+
+    if (fd < 0) return -1;
+    if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) < 0 ||
+        !(abs[ABS_MT_POSITION_X / (8 * sizeof(long))] & (1UL << (ABS_MT_POSITION_X % (8 * sizeof(long)))))) {
+        close(fd);
+        return -1;
+    }
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &info) == 0) touchMinX = info.minimum, touchMaxX = info.maximum;
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &info) == 0) touchMinY = info.minimum, touchMaxY = info.maximum;
+    return fd;
+}
+
+static void TouchOpen(void)
+{
+    const char *path = SDL_getenv("WIPEOUT_TOUCH_DEVICE");
+    const char *how = SDL_getenv("WIPEOUT_TOUCH_ORIENT"); /* any of "swap" "flipx" "flipy" */
+
+    if (how) {
+        touchSwapXY = SDL_strstr(how, "swap") != NULL;
+        touchFlipX = SDL_strstr(how, "flipx") != NULL;
+        touchFlipY = SDL_strstr(how, "flipy") != NULL;
+    }
+    if (path) {
+        touchFd = TouchscreenNamed(path);
+    } else {
+        DIR *dir = opendir("/dev/input");
+        struct dirent *entry;
+        char node[300];
+
+        while (dir && touchFd < 0 && (entry = readdir(dir))) {
+            if (SDL_strncmp(entry->d_name, "event", 5)) continue;
+            SDL_snprintf(node, sizeof(node), "/dev/input/%s", entry->d_name);
+            touchFd = TouchscreenNamed(node);
+        }
+        if (dir) closedir(dir);
+    }
+    SDL_Log("touchscreen: %s (x %d-%d, y %d-%d)", touchFd >= 0 ? "found" : "none", touchMinX, touchMaxX, touchMinY,
+            touchMaxY);
+}
+
+/* the touchscreen's events since the last frame: a new touch is a tap, at the bottom screen's console pixels
+   (320 x 240) */
+static void TouchPoll(void)
+{
+    struct input_event ev;
+
+    if (touchFd < 0) return;
+    while (read(touchFd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_X) touchX = ev.value;
+        else if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_Y) touchY = ev.value;
+        else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
+            if (ev.value && !touchDown) touchTapped = 2; /* (its position may come after: taken at SYN_REPORT) */
+            touchDown = ev.value;
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && touchTapped == 2) {
+            float fx = (float)(touchX - touchMinX) / (float)SDL_max(touchMaxX - touchMinX, 1);
+            float fy = (float)(touchY - touchMinY) / (float)SDL_max(touchMaxY - touchMinY, 1);
+            if (touchSwapXY) {
+                float t = fx;
+                fx = fy, fy = t;
+            }
+            if (touchFlipX) fx = 1 - fx;
+            if (touchFlipY) fy = 1 - fy;
+            touchTapX = (int)(fx * 320), touchTapY = (int)(fy * 240);
+            touchTapped = 1;
+            touchTapAge = 0;
+            SDL_Log("tap %d,%d (raw %d,%d)", touchTapX, touchTapY, touchX, touchY);
+        }
+    }
+}
+
+/* a new touch of the bottom screen since the last call, and where (hud.c's music panel) */
+int PortTouchTap(int *x, int *y)
+{
+    TouchPoll();
+    if (touchTapped != 1 || touchTapAge > 4) return 0; /* (a tap a few fields old: in a menu, before the race) */
+    touchTapped = 0;
+    *x = touchTapX, *y = touchTapY;
+    return 1;
+}
+#endif
+
 int PortVideoInit(void)
 {
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -82,7 +452,7 @@ int PortVideoInit(void)
     } else if (portConfig.fullscreen) {
         flags |= SDL_WINDOW_FULLSCREEN;
     }
-#if defined(__EMSCRIPTEN__) || defined(PORT_MOBILE)
+#if defined(__EMSCRIPTEN__) || defined(PORT_MOBILE) || defined(PORT_GLES)
 #ifdef __EMSCRIPTEN__
     /* viewport.js owns CSS bounds; SDL's resizable window follows them at the current pixel density. */
     /* The game owns its offscreen depth and alpha buffers. The browser's
@@ -106,7 +476,16 @@ int PortVideoInit(void)
 #ifdef PORT_MOBILE
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"); /* (the game is wide, whichever way up) */
 #endif
+#ifdef PORT_GLES
+    {
+        /* WIPEOUT_DISPLAY: the display (by name, e.g. "DSI-2") a handheld with two screens draws on */
+        SDL_DisplayID chosen = DisplayNamed(SDL_getenv("WIPEOUT_DISPLAY"), 1);
+        window = chosen ? WindowOn(chosen, "Wipeout XL", portConfig.windowWidth, portConfig.windowHeight, flags)
+                        : SDL_CreateWindow("Wipeout XL", portConfig.windowWidth, portConfig.windowHeight, flags);
+    }
+#else
     window = SDL_CreateWindow("Wipeout XL", portConfig.windowWidth, portConfig.windowHeight, flags);
+#endif
     if (!window) {
         SDL_Log("window: %s", SDL_GetError());
         return 0;
@@ -116,6 +495,12 @@ int PortVideoInit(void)
         SDL_Log("OpenGL: %s", SDL_GetError());
         return 0;
     }
+#ifdef PORT_DUAL_SCREEN
+    BottomOpen(flags);
+    if (bottom.open) {
+        TouchOpen();
+    }
+#endif
     SDL_GL_MakeCurrent(window, context);
     SDL_SetPointerProperty(SDL_GetWindowProperties(window), "wipeout.opengl.context", context);
     RenderBackend preferred = (RenderBackend)portSettings.graphicsBackend;
@@ -284,7 +669,8 @@ static void TimingLog(void)
         if (intervals) fprintf(intervals, "seconds,interval_ms,game_frame\n");
         opened = 1;
         if (path && !portConfig.secondPlayer) file = fopen(path, "w");
-        if (file) fprintf(file, "seconds,display_fps,game_fps,field_hz,racing,cap\n");
+        if (file) fprintf(file, "seconds,display_fps,game_fps,field_hz,racing,cap,"
+                                "arr_n,arr_kb,arr_ms,up_n,up_kb,up_ms,rd_n,rd_kb,rd_ms\n");
     }
     if (!file && !intervals) return;
     now = SDL_GetTicksNS();
@@ -299,9 +685,15 @@ static void TimingLog(void)
         wasRacing = racing;
     } else if (now - last >= 1000000000ull) {
         double seconds = (now - last) / 1e9;
-        fprintf(file, "%.3f,%.3f,%.3f,%.3f,%d,%d\n", now/1e9, (shown-pictures)/seconds,
+        extern unsigned long long portGlStats[3][3];
+        fprintf(file, "%.3f,%.3f,%.3f,%.3f,%d,%d", now/1e9, (shown-pictures)/seconds,
                 (PortGameFrames()-frames)/seconds, (PsxFieldCount()-fieldCount)/seconds, racing,
                 portSettings.frameRate == FRAME_RATE_CAPPED ? portSettings.frameCap : 0);
+        for (int k = 0; k < 3; k++) {
+            fprintf(file, ",%llu,%llu,%.1f", portGlStats[k][0], portGlStats[k][1] / 1024, portGlStats[k][2] / 1e6);
+            portGlStats[k][0] = portGlStats[k][1] = portGlStats[k][2] = 0;
+        }
+        fputc('\n', file);
         fflush(file);
         last = now; frames = PortGameFrames(); fieldCount = PsxFieldCount(); pictures = shown;
     }
@@ -424,6 +816,10 @@ int PortPumpEvents(void)
             PsxAudioSetSurround(now); /* (the setting can change in the debug console) */
         }
     }
+#ifdef PORT_DUAL_SCREEN
+    TouchPoll();
+    touchTapAge++;
+#endif
     while (SDL_PollEvent(&event)) {
         if (event.type == SDL_EVENT_QUIT) {
             PortAutoSaveAtExit(); /* what changed since the last save (game/src/portsave.c) */

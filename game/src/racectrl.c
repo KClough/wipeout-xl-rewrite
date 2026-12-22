@@ -336,6 +336,9 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
         else if(gameData->rapierComplete) LoadModel(teamShip,phantomShipName);
     }
     trackNameScroll=480;gameData->raceInfo=0;medalDisplay=0;
+#ifdef PORT_DUAL_SCREEN
+    { extern int portMusicOverride; portMusicOverride=0; } /* Port: each race starts on the chosen music (hud.c) */
+#endif
     PortLinkRaceView(1); /* Port: a linked race splits the window between the two players (portlink.c) */
     for(;;) {
         Restart(&locals.resetData);InitRaceData(&pauseState);
@@ -453,7 +456,13 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
                 UpdateShipTrails(shipIndex,attractDelayFrames);locals.updateTrails=1;
                 if(shipTargetIndex[ownShip]==100) shipIndex[ownShip].attr&=~VIEW_IN;
                 if((shipTargetIndex[ownShip]&7)<4 && shipTargetIndex[ownShip]>=16 && !(shipIndex[ownShip].combatAttr&4)) {
+#ifdef PORT_DUAL_SCREEN
+                    { extern void PortAlertBegin(void); PortAlertBegin(); } /* Port: an alert, on the top screen (hud.c) */
+#endif
                     CentreText(overtakeMessage,15,64,12,1);CentreText(msgOvertake,45,128,8,0);
+#ifdef PORT_DUAL_SCREEN
+                    { extern void PortAlertEnd(void); PortAlertEnd(); }
+#endif
                     if(!(shipTargetIndex[ownShip]&7)) PlayNote(48,255,15,15,256);
                 }
                 /* the ships being destroyed: shipTargetIndex counts down their last frames */

@@ -294,6 +294,19 @@ static void update_gamepad(int port)
     BUTTON(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_R1);
     BUTTON(SDL_GAMEPAD_BUTTON_START, PAD_START);
     BUTTON(SDL_GAMEPAD_BUTTON_BACK, PAD_SELECT);
+    {
+        /* WIPEOUT_QUIT_COMBO (handhelds without a window to close): Select and Start held together close the game */
+        static int quitCombo = -1;
+        static int quitHeld;
+        extern void PortQuit(void);
+
+        if (quitCombo < 0) quitCombo = SDL_getenv("WIPEOUT_QUIT_COMBO") != NULL;
+        if (quitCombo && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_BACK) && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_START)) {
+            if (++quitHeld == 30) PortQuit(); /* half a second */
+        } else {
+            quitHeld = 0;
+        }
+    }
     BUTTON(SDL_GAMEPAD_BUTTON_LEFT_STICK, PAD_L3);
     BUTTON(SDL_GAMEPAD_BUTTON_RIGHT_STICK, PAD_R3);
     BUTTON(SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_UP);

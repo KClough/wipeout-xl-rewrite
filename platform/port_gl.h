@@ -13,7 +13,7 @@
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>
 #define PORT_GL_LINKED 1
-#elif defined(SDL_PLATFORM_ANDROID)
+#elif defined(SDL_PLATFORM_ANDROID) || defined(PORT_GLES)
 #include <GLES3/gl3.h>
 #define PORT_GL_LINKED 1
 #else

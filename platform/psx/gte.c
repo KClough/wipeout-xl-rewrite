@@ -269,6 +269,44 @@ typedef struct Binding {
 static Binding bindings[BINDING_SLOTS];
 static uint64_t bindingRevision;
 
+#if defined(__3DS__) || defined(__linux__)
+/* 3DS: the game's packet buffers (GteBindRegion: the two primitive buffers) bind each word in a table of their own,
+   indexed by its offset: no hashing, and 176 KB read in step with the packets instead of 3 MB of hash table read
+   at random (cache misses on the console: most of the cost of finding a packet's projections) */
+typedef struct RegionBinding {
+    uint32_t frame; /* preciseFrame when bound (0: never) */
+    uint32_t handle;
+} RegionBinding;
+#define BIND_REGIONS 4
+static struct {
+    const char *start, *end;
+    RegionBinding *words;
+} bindRegions[BIND_REGIONS];
+static int bindRegionCount;
+
+void GteBindRegion(const void *start, size_t bytes)
+{
+    RegionBinding *words = bindRegionCount < BIND_REGIONS ? calloc(bytes / 4, sizeof(RegionBinding)) : NULL;
+
+    if (!words) {
+        return;
+    }
+    bindRegions[bindRegionCount].start = (const char *)start;
+    bindRegions[bindRegionCount].end = (const char *)start + bytes / 4 * 4;
+    bindRegions[bindRegionCount].words = words;
+    bindRegionCount++;
+}
+
+static inline RegionBinding *RegionWord(const void *address)
+{
+    for (int r = 0; r < bindRegionCount; r++) {
+        if ((const char *)address >= bindRegions[r].start && (const char *)address < bindRegions[r].end) {
+            return &bindRegions[r].words[((const char *)address - bindRegions[r].start) >> 2];
+        }
+    }
+    return NULL;
+}
+#endif
 /* Interpolated pictures resolve the same packet corners repeatedly. Keep record
    indices, so changes to projection values are still read from the live records. */
 #define RESOLVE_CACHE_SLOTS 4096
@@ -954,6 +992,20 @@ static uint32_t BindingSlot(const void *address)
 
 void GteBindPrecise(const void *address, uint32_t handle)
 {
+#if defined(__3DS__) || defined(__linux__)
+    {
+        RegionBinding *e = RegionWord(address);
+        if (e) {
+            if (!handle && e->frame != preciseFrame) {
+                return; /* nothing to undo */
+            }
+            if (e->frame != preciseFrame || e->handle != handle) bindingRevision++;
+            e->frame = preciseFrame;
+            e->handle = handle;
+            return;
+        }
+    }
+#endif
     uint32_t slot = BindingSlot(address), probe;
 
     for (probe = 0; probe < 64; probe++) {
@@ -981,6 +1033,12 @@ void GteBindFlat(const void *address)
 /* Whether a packet vertex was bound flat this frame. */
 static int BoundFlat(const void *address)
 {
+#if defined(__3DS__) || defined(__linux__)
+    {
+        RegionBinding *e = RegionWord(address);
+        if (e) return e->frame == preciseFrame && e->handle == FLAT_HANDLE;
+    }
+#endif
     uint32_t slot = BindingSlot(address), probe;
 
     for (probe = 0; probe < 64; probe++) {
@@ -999,6 +1057,16 @@ static int BoundFlat(const void *address)
    screen position. */
 static int32_t BoundRecord(const void *address, uint32_t xy)
 {
+#if defined(__3DS__) || defined(__linux__)
+    {
+        RegionBinding *e = RegionWord(address);
+        if (e) {
+            if (e->frame != preciseFrame) return -1;
+            int32_t record = e->handle == FLAT_HANDLE ? -1 : HandleRecord(e->handle);
+            return record >= 0 && records[record].key == xy ? record : -1;
+        }
+    }
+#endif
     uint32_t slot = BindingSlot(address), probe;
 
     for (probe = 0; probe < 64; probe++) {
@@ -1204,6 +1272,17 @@ static int BoundPrimitive(const uint32_t *xy, const void *const *addresses, int 
                           int32_t chosen[GTE_RESOLVE_MAX])
 {
     for (int i = 0; i < count; i++) {
+#if defined(__3DS__) || defined(__linux__)
+        RegionBinding *e = RegionWord(addresses[i]);
+        if (e) {
+            uint32_t handle = e->frame == preciseFrame ? e->handle : 0;
+            if (handle == FLAT_HANDLE) return -1;
+            int32_t record = HandleRecord(handle);
+            chosen[i] = record;
+            if (record < 0 || records[record].key != xy[i]) return 0;
+            continue;
+        }
+#endif
         uint32_t slot = BindingSlot(addresses[i]);
         uint32_t handle = 0;
         for (int probe = 0; probe < 64; probe++) {

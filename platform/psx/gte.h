@@ -59,6 +59,8 @@ int GteResolvedBound(void);
    then drawn from that projection (while the word still holds its position), whatever else rounds to
    the same pixel. addresses[] of GteResolvePrecise: the xy words of the packet, or NULL. */
 uint32_t GtePreciseHandle(int reg);
+#include <stddef.h>
+void GteBindRegion(const void *start, size_t bytes); /* a packet buffer bound by offset (gte.c) */
 void GteBindPrecise(const void *address, uint32_t handle);
 /* A packet's xy word the renderer placed in 2D (about a projection, say): the primitive is drawn as given, not
    matched to whatever projections land on the same pixels. */

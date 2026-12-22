@@ -1004,6 +1004,179 @@ extern int hudFrame;
 #define LAP_ROW_HEIGHT    REGION(10, 12)
 #define LAP_LABEL_OFFSET  REGION(4, 6)
 #define LAP_TIME_Y        REGION(201, 222)
+#ifdef PORT_DUAL_SCREEN
+#define LAP_SHIFT LAPS_UP   /* Port: the lap times above the bottom screen's music row */
+#else
+#define LAP_SHIFT 0
+#endif
+
+#ifdef PORT_DUAL_SCREEN
+/* Port: the race's alerts (autopilot, wrong way, perfect lap, overtaking, extended time) stay on the top screen,
+   where they are seen (as the 3DS port): their quads, from here to PortAlertEnd */
+static POLY_FT4 *alertStart;
+
+void PortAlertBegin(void)
+{
+    alertStart = &quadPool[quadIndex];
+}
+
+void PortAlertEnd(void)
+{
+    extern void PsxHudKeepTopCentre(const void *start, const void *end);
+    if (alertStart) PsxHudKeepTopCentre(alertStart, &quadPool[quadIndex]);
+    alertStart = NULL;
+}
+#define ALERT_BEGIN PortAlertBegin()
+#define ALERT_END PortAlertEnd()
+#else
+#define ALERT_BEGIN
+#define ALERT_END
+#endif
+
+#ifdef PORT_DUAL_SCREEN
+/* Port: the bottom screen (the race HUD's: a second screen, gpu_renderer.c) has a music panel: the track playing and buttons to
+   tap for the one before or after, drawn like the pause menu's audio box (grey boxes taken from what is behind them,
+   the HUD's fonts, yellow for the button tapped). */
+extern int PortHudBottom(void);
+extern int PortTouchTap(int *x, int *y);
+extern int cdMusicCount;
+
+/* a row along the bottom: PREV, the track and artist, NEXT (the lap times move up over it: LAPS_UP) */
+#define MUSIC_X 0
+#define MUSIC_Y 206
+#define MUSIC_W 320
+#define MUSIC_H 34
+#define MUSIC_BUTTON_Y (MUSIC_Y + 4)
+#define MUSIC_BUTTON_H 26
+#define MUSIC_BUTTON_W 76
+#define LAPS_UP (PortHudBottom() ? 18 : 0)
+/* the weapon icon, three times the console's size, on the right (effects.c) */
+#define WEAPON_BIG_SIZE (47 * 3)
+#define WEAPON_BIG_X 140
+#define WEAPON_BIG_Y 30
+
+static POLY_G4 musicBox[3][2];
+static DR_MODE musicMode[3][2];
+static POLY_F3 musicArrow[2][2];
+static int musicLit[2]; /* frames the button tapped stays yellow */
+
+/* the panel: the audio box's grey taken from what is behind it (mode 2); a button: the grey added (mode 1), more when
+   lit */
+static void MusicBox(int i, int x, int y, int w, int h, int button, int lit)
+{
+    POLY_G4 *p = &musicBox[i][CurrentScreen];
+    u_char dark = lit ? 0x30 : 0x18, light = lit ? 0x60 : 0x30;
+
+    SetPolyG4(p);
+    if (!button) dark = 0x20, light = 0x40;
+    p->r0 = p->g0 = p->b0 = dark;
+    p->r1 = p->g1 = p->b1 = light;
+    p->r2 = p->g2 = p->b2 = light;
+    p->r3 = p->g3 = p->b3 = dark;
+    p->x0 = x;     p->y0 = y;
+    p->x1 = x + w; p->y1 = y;
+    p->x2 = x;     p->y2 = y + h;
+    p->x3 = x + w; p->y3 = y + h;
+    SetSemiTrans(p, 1);
+    SetDrawMode(&musicMode[i][CurrentScreen], 1, 1, GetTPage(2, button ? 1 : 2, 0, 0), 0);
+    AddPrim(OT[CurrentScreen], p);
+    AddPrim(OT[CurrentScreen], &musicMode[i][CurrentScreen]);
+}
+
+static int TextWidth8(const char *text)
+{
+    int width = 0;
+
+    for (; *text; text++) width += *text == ' ' ? FontSpace(8) : fontGlyphs8[*text - 'A'].width;
+    return width;
+}
+
+/* A button: an arrow and a word, centred in it (the arrow before the word for PREV, after it for NEXT) */
+static void MusicButton(int i, int x, const char *label)
+{
+    int lit = musicLit[i] > 0;
+    int box = x;
+    int width = TextWidth8(label), arrowW = 6, gap = 4;
+    int left = x + (MUSIC_BUTTON_W - width - arrowW - gap) / 2;
+    int cy = MUSIC_BUTTON_Y + MUSIC_BUTTON_H / 2;
+    int textX = i == 0 ? left + arrowW + gap : left;
+    int arrowX = i == 0 ? left : left + width + gap;
+    POLY_F3 *a = &musicArrow[i][CurrentScreen];
+
+    AddText((unsigned char *)label, textX, cy - 4, 8, lit ? 0 : 1);
+    SetPolyF3(a);
+    a->r0 = lit ? 230 : 192;
+    a->g0 = lit ? 176 : 192;
+    a->b0 = lit ? 24 : 192;
+    if (i == 0) {
+        a->x0 = arrowX;          a->y0 = cy;
+        a->x1 = arrowX + arrowW; a->y1 = cy - 5;
+        a->x2 = arrowX + arrowW; a->y2 = cy + 5;
+    } else {
+        a->x0 = arrowX + arrowW; a->y0 = cy;
+        a->x1 = arrowX;          a->y1 = cy - 5;
+        a->x2 = arrowX;          a->y2 = cy + 5;
+    }
+    AddPrim(OT[CurrentScreen], a);
+    MusicBox(1 + i, box, MUSIC_BUTTON_Y, MUSIC_BUTTON_W, MUSIC_BUTTON_H, 1, lit);
+    if (musicLit[i] > 0) musicLit[i]--;
+}
+
+/* The music this race plays instead of the chosen track (0: none). The buttons never change the setting: with a
+   track chosen, its neighbours play for this race (ayrace.c's SetInGameCDTrack keeps to it), and the next race
+   starts on the chosen one again (racectrl.c clears it). */
+int portMusicOverride;
+
+static int MusicPlaying(const ConfigData *game)
+{
+    return portMusicOverride ? portMusicOverride : game->cdTrack == 1 ? cdMusicTable[cdMusicIndex] : game->cdTrack;
+}
+
+/* The track before or after the one playing: the shuffled list's (cdTrack 1) or the playing track's neighbour */
+static void ChangeMusic(ConfigData *game, int step)
+{
+    int songs = cdMusicCount - 1;
+
+    if (game->cdTrack == 1) {
+        cdMusicIndex = (u_char)((cdMusicIndex + step + songs) % songs);
+        cdMusicTrack = cdMusicTable[cdMusicIndex];
+    } else {
+        int next = MusicPlaying(game) + step;
+        if (next < 2) next = cdMusicCount;
+        if (next > cdMusicCount) next = 2;
+        portMusicOverride = next;
+        cdMusicTrack = next;
+    }
+    CdMusicPlay(cdMusicTrack, 0);
+    PlayNote(8, 255, 15, 15, 256); /* (the menus' click) */
+}
+
+static void MusicPanel(ConfigData *game, int choice)
+{
+    int x, y;
+    int track = MusicPlaying(game);
+
+    if (choice != -1) return; /* (paused: the pause menu's audio box has the music) */
+    {
+        extern void PsxHudBottom(const void *start, const void *end);
+        PsxHudBottom(musicBox, musicBox + 3);
+        PsxHudBottom(musicMode, musicMode + 3);
+        PsxHudBottom(musicArrow, musicArrow + 2);
+    }
+    if (PortTouchTap(&x, &y) && y >= MUSIC_Y - 10 && (x < 4 + MUSIC_BUTTON_W + 30 || x >= MUSIC_W - 4 - MUSIC_BUTTON_W - 30)) {
+        int i = x >= MUSIC_W / 2;
+        ChangeMusic(game, i ? 1 : -1);
+        musicLit[i] = 8;
+        track = MusicPlaying(game);
+    }
+    /* (in the table, what is added last is drawn first: the words, then the buttons, then the panel behind them) */
+    PrintCX((u_char *)GetCdTrackName(track - 1), MUSIC_W / 2, MUSIC_Y + 8);
+    PrintCX((u_char *)GetCdTrackArtist(track - 1), MUSIC_W / 2, MUSIC_Y + 19);
+    MusicButton(0, 4, "PREV");
+    MusicButton(1, MUSIC_W - 4 - MUSIC_BUTTON_W, "NEXT");
+    MusicBox(0, MUSIC_X, MUSIC_Y, MUSIC_W, MUSIC_H, 0, 0);
+}
+#endif
 
 void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *gameData, HiScoreData *scoreData)
 {
@@ -1012,6 +1185,20 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
     int racingCount, speed;
     short autopilot;
     char *trackName, *artist;
+
+    /* Port: where the position, lap and check readouts and the rear-lock warning go (the console's places; the 3DS's
+       bottom screen puts position and lap at the upper left, the check time below them, the weapon on the right) */
+    int posDX = 0, posDY = 0, checkX = 20, checkDY = 0, rearX = 168, rearY = 68;
+#ifdef PORT_DUAL_SCREEN
+    POLY_FT4 *bottomStart = &quadPool[quadIndex]; /* Port: the HUD's text from here (done:) goes to the bottom screen */
+#endif
+#ifdef PORT_DUAL_SCREEN
+    if (PortHudBottom()) {
+        posDX = 44 - 260, posDY = -8;
+        checkX = 12, checkDY = 64;
+        rearX = WEAPON_BIG_X + WEAPON_BIG_SIZE / 2, rearY = WEAPON_BIG_Y + WEAPON_BIG_SIZE + 6;
+    }
+#endif
 
     locals.rows = classRowY[portPal]; /* the European program has its own rows */
     racingCount = 0;
@@ -1054,30 +1241,50 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
         if (!(shipIndex[ownShip].attr & RACING)) goto finishShips;
         if (!PortPcData()) { /* Port: the PC version's HUD shows it with the rest (below) */
             if (shipIndex[ownShip].lap < classLaps[gameData->shipClass] + 1)
-                AddTime(shipIndex[ownShip].lapTimes[lap - 1], 16, LAP_TIME_Y, 16, 1, 1);
+                AddTime(shipIndex[ownShip].lapTimes[lap - 1], 16, LAP_TIME_Y - LAP_SHIFT, 16, 1, 1);
             else
-                AddTime(shipIndex[ownShip].lapTimes[classLaps[gameData->shipClass] - 1], 16, LAP_TIME_Y, 16, 1, 1);
+                AddTime(shipIndex[ownShip].lapTimes[classLaps[gameData->shipClass] - 1], 16, LAP_TIME_Y - LAP_SHIFT, 16, 1, 1);
         }
     }
     if (PortPcData() && (shipIndex[ownShip].attr & RACING)) {
         PcRaceHud(shipIndex, choice, gameData, position); /* Port: the PC version's HUD (pc/pchud.c) */
     } else if (shipIndex[ownShip].attr & RACING) {
         if (shipIndex[ownShip].combatAttr & 0x4000) {
-            Print(msgLapTimes, 22, locals.rows.y[gameData->shipClass] - 8, 8);
+#ifdef PORT_DUAL_SCREEN
+            if (PortHudBottom()) /* Port: on the bottom screen, the size and yellow of the other labels */
+                AddText((unsigned char *)msgLapTimes, checkX, locals.rows.y[gameData->shipClass] - 10 - LAP_SHIFT, 8, 0);
+            else
+#endif
+            Print(msgLapTimes, 22, locals.rows.y[gameData->shipClass] - 8 - LAP_SHIFT, 8);
+#ifdef PORT_DUAL_SCREEN
+            if (PortHudBottom()) {
+                /* Port: on the bottom screen a finished lap's row only: its number a label (yellow), its time white,
+                   as the other readouts */
+                for (i = 1; i < shipIndex[ownShip].lap && i < classLaps[gameData->shipClass]; i++) {
+                    int rowY = locals.rows.y[gameData->shipClass] + i * LAP_ROW_HEIGHT - 8 - LAP_SHIFT;
+                    AddNumber(i, checkX, rowY, 8, 0);
+                    AddTime(shipIndex[ownShip].lapTimes[i - 1], checkX + 18, rowY, 8, 1, 1);
+                }
+            } else
+#endif
+            {
             for (i = 0; i < classLaps[gameData->shipClass] - 1; i++) {
                 sprintf(locals.text, fmtNumber, i + 1);
-                Print(locals.text, 16, locals.rows.y[gameData->shipClass] + i * LAP_ROW_HEIGHT + LAP_LABEL_OFFSET, 8);
+                Print(locals.text, 16, locals.rows.y[gameData->shipClass] + i * LAP_ROW_HEIGHT + LAP_LABEL_OFFSET - LAP_SHIFT, 8);
             }
             for (i = 1; i < shipIndex[ownShip].lap; i++) {
                 if (i < classLaps[gameData->shipClass])
-                    AddTime(shipIndex[ownShip].lapTimes[i - 1], 24, locals.rows.y[gameData->shipClass] + i * LAP_ROW_HEIGHT - 8, 8, 0, 1);
+                    AddTime(shipIndex[ownShip].lapTimes[i - 1], 24, locals.rows.y[gameData->shipClass] + i * LAP_ROW_HEIGHT - 8 - LAP_SHIFT, 8, 0, 1);
+            }
             }
         }
         autopilot = shipIndex[ownShip].autopilotCount;
         if (autopilot) {
+            ALERT_BEGIN;
             AddText(msgAutopilot, 120, PAL_TEXT_Y(108), 8, 0);
             if (autopilot < PAL_TIME(30)) AddText(msgDisengaging, 110, 120, 8, 0);
             else AddNumber((short)(autopilot / PAL_TIME(30)), 160, PAL_TEXT_Y(128), 12, 1);
+            ALERT_END;
             speed = shipIndex[ownShip].moveDist * 34;
         } else speed = shipIndex[ownShip].speed;
         if (gameType != GAME_SINGLE_PLAYER && linkRaceEnd != 2) {
@@ -1086,19 +1293,26 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
             else AddNumber(1, 274, 84, 8, 0);
             AddNumber(remoteRacePos, 290, 84, 8, 1);
         }
-        AddText(msgLap, 255, PAL_TEXT_Y(50), 8, 0);
+        AddText(msgLap, 255 + posDX, posDY + PAL_TEXT_Y(50), 8, 0);
         if (shipIndex[ownShip].lap > classLaps[gameData->shipClass])
-            AddJustifyNumber(classLaps[gameData->shipClass], 260, PAL_TEXT_Y(60), 16, 1);
-        else AddJustifyNumber(shipIndex[ownShip].lap, 260, PAL_TEXT_Y(60), 16, 1);
-        AddText(msgOf, 260, PAL_TEXT_Y(68), 8, 0);
-        AddNumber(classLaps[gameData->shipClass], 282, PAL_TEXT_Y(60), 16, 1);
+            AddJustifyNumber(classLaps[gameData->shipClass], 260 + posDX, posDY + PAL_TEXT_Y(60), 16, 1);
+        else AddJustifyNumber(shipIndex[ownShip].lap, 260 + posDX, posDY + PAL_TEXT_Y(60), 16, 1);
+        AddText(msgOf, 260 + posDX, posDY + PAL_TEXT_Y(68), 8, 0);
+        AddNumber(classLaps[gameData->shipClass], 282 + posDX, posDY + PAL_TEXT_Y(60), 16, 1);
         if (shipIndex[ownShip].rearTarget != -1 && rearLockCycle < 13 && shipIndex[ownShip].weapon == WEAPON_MISSILE)
             /* Port: the call passed a fourth argument (the size, 8) that PrintCX never reads; dropped. */
-            PrintCX(msgRearLock, 168, 68);
+            PrintCX(msgRearLock, rearX, rearY);
         if (perfectLapCount) {
+            ALERT_BEGIN;
             CentreText(msgPerfectLap, 120, PAL_TEXT_Y(160), 8, 1);
+            ALERT_END;
             perfectLapCount--;
         }
+#ifdef PORT_DUAL_SCREEN
+        if (PortHudBottom()) {
+            MusicPanel(gameData, choice); /* Port: the bottom screen's music panel, in place of the scrolling name */
+        } else
+#endif
         if (trackNameScroll >= -479) {
             trackNameOffset = trackNameScroll;
             if ((unsigned)(trackNameScroll + 199) < 199) trackNameOffset = 0;
@@ -1113,22 +1327,35 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
             /* Port: the call passed a fifth argument (1) that Print never reads; dropped. */
             Print(trackNameText, 16, (trackNameOffset >> 2) + PAL_PANEL_Y(217), 8);
         }
-        AddText(msgCheck, 20, PAL_TEXT_Y(20), 8, 0);
+        AddText(msgCheck, checkX, checkDY + PAL_TEXT_Y(20), 8, 0);
         for (i = 0; i < 15; i++)
             if (!(shipIndex[i].combatAttr & DESTROYED)) racingCount++;
-        AddText(msgPos, 255, PAL_TEXT_Y(20), 8, 0);
-        AddJustifyNumber(position, 260, PAL_TEXT_Y(30), 16, 1);
-        AddText(msgOf, 260, PAL_TEXT_Y(38), 8, 0);
-        AddNumber((short)racingCount, 282, PAL_TEXT_Y(30), 16, 1);
+        AddText(msgPos, 255 + posDX, posDY + PAL_TEXT_Y(20), 8, 0);
+        AddJustifyNumber(position, 260 + posDX, posDY + PAL_TEXT_Y(30), 16, 1);
+        AddText(msgOf, 260 + posDX, posDY + PAL_TEXT_Y(38), 8, 0);
+        AddNumber((short)racingCount, 282 + posDX, posDY + PAL_TEXT_Y(30), 16, 1);
         if ((shipIndex[ownShip].attr & RACING) && shipIndex[ownShip].lap >= 0) {
             if (checkTimer <= 0) {
-                if (hudFrame % 30 < 21) AddTime(checkTimer, 20, PAL_TEXT_Y(30), 16, 0, 1);
-            } else AddTime(checkTimer, 20, PAL_TEXT_Y(30), 16, 1, 1);
+                if (hudFrame % 30 < 21) AddTime(checkTimer, checkX, checkDY + PAL_TEXT_Y(30), 16, 0, 1);
+            } else AddTime(checkTimer, checkX, checkDY + PAL_TEXT_Y(30), 16, 1, 1);
         }
         /* Port: junction.ptr == (TrackSection *)-1 tested the 32-bit slot; compare the slot as the index (-1 = no junction). */
         if (choice == -1 && autopilot == 0 && shipDamage[ownShip] < 100 && !(shipIndex[ownShip].attr & DIRECTION) && shipIndex[ownShip].nearTrkSect->junction.index == -1 && shipIndex[ownShip].nearTrkSect->nextSection.ptr->junction.index == -1)
+        {
+            ALERT_BEGIN;
             CentreText(msgWrongWay, 50, PAL_TEXT_Y(110), 8, 0);
+            ALERT_END;
+        }
+#ifdef PORT_DUAL_SCREEN
+        {
+            extern void PsxHudKeepTop(const void *start, const void *end);
+            void *speedDigits = &quadPool[quadIndex];
+            AddJustifyNumber(speed / 95, 240, PAL_PANEL_Y(171), 16, 1);
+            PsxHudKeepTop(speedDigits, &quadPool[quadIndex]); /* Port: a second screen keeps the speedometer on the top screen */
+        }
+#else
         AddJustifyNumber(speed / 95, 240, PAL_PANEL_Y(171), 16, 1);
+#endif
     }
 finishShips:
     for (i = 0; i < 15; i++) {
@@ -1165,8 +1392,20 @@ finishShips:
         if (shipIndex[ownShip].attr & RESCUE) shipIndex[ownShip].speed = 0;
         AddPrim(OT[CurrentScreen], &speedo->frame[CurrentScreen]);
         fill_speedo(speedo, shipIndex, gameData, choice);
+#ifdef PORT_DUAL_SCREEN
+        {
+            extern void PsxHudKeepTop(const void *start, const void *end);
+            PsxHudKeepTop(speedo, speedo + 1); /* Port: a second screen keeps the speedometer on the top screen */
+        }
+#endif
     }
 done:
+#ifdef PORT_DUAL_SCREEN
+    {
+        extern void PsxHudBottom(const void *start, const void *end);
+        PsxHudBottom(bottomStart, &quadPool[quadIndex]);
+    }
+#endif
     hudFrame++;
 }
 
@@ -1552,7 +1791,9 @@ checkpointPass:
             }
             if ((shipIndex[ownShip].attr & RACING) && (shipIndex[ownShip].lap > 0) && (bonusFrames > 0)) {
                 if ((bonusFlashFrame % 30) < 21) {
+                    ALERT_BEGIN;
                     CentreText(msgExtendedTime, 230, PAL_TEXT_Y(75), 8, 0);
+                    ALERT_END;
                 }
                 bonusFrames -= 1;
             }

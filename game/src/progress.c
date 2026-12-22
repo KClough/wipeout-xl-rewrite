@@ -561,6 +561,12 @@ void VsyncFunc(void)
             lastWadCurrent = wad->current;
         }
         shownPercent = loadPercent; /* Port: for LoadScreenFinish */
+#ifdef PORT_DUAL_SCREEN
+        {
+            extern void PortBottomColour(unsigned int rgba);
+            PortBottomColour(0x00002EFF); /* Port: the loading screen's blue (0, 0, 0x2E) on the bottom screen too */
+        }
+#endif
         if (PortPcData()) {
             PcLoadScreen(loadFrame, loadPercent); /* Port: the PC version's loading screen (pc/pcload.c) */
         } else {

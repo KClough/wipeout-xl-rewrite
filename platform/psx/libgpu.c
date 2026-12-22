@@ -59,12 +59,17 @@ static struct {
     char *start;
     size_t bytes;
     uint32_t first;
-} regions[8];
+} regions[16];
 static int regionCount;
 static uint32_t regionNext = REGION_FIRST;
 
 void PsxLinkRegion(void *start, size_t bytes)
 {
+    for (int r = 0; r < regionCount; r++) {
+        if ((char *)start >= regions[r].start && (char *)start + bytes <= regions[r].start + regions[r].bytes) {
+            return; /* (inside one already) */
+        }
+    }
     if (regionCount == (int)(sizeof(regions) / sizeof(regions[0])) || regionNext + bytes / 4 >= LINK_END) {
         fprintf(stderr, "libgpu: no link numbers left for a packet buffer\n");
         abort();
@@ -593,6 +598,22 @@ int ResetGraph(int mode)
 {
     uint32_t word;
 
+#ifdef __linux__
+    {
+        /* the game's ordering tables and primitive buffers link by their offset, not through the hash table
+           (ClearOTagR's 9792 entries and each AddPrim hashed a pointer every frame); as the 3DS port's .bss */
+        extern u_long otBuffer0[8192], otBuffer1[8192], ot2Buffer0[1600], ot2Buffer1[1600];
+        extern char PrimitiveBuffer0[], PrimitiveBuffer1[];
+        static int registered;
+        if (!registered) {
+            registered = 1;
+            PsxLinkRegion(otBuffer0, sizeof(otBuffer0)); PsxLinkRegion(otBuffer1, sizeof(otBuffer1));
+            PsxLinkRegion(ot2Buffer0, sizeof(ot2Buffer0)); PsxLinkRegion(ot2Buffer1, sizeof(ot2Buffer1));
+            PsxLinkRegion(PrimitiveBuffer0, 44032); PsxLinkRegion(PrimitiveBuffer1, 44032);
+            GteBindRegion(PrimitiveBuffer0, 44032); GteBindRegion(PrimitiveBuffer1, 44032);
+        }
+    }
+#endif
     ReadPendingTables();
     GpuInit();
     if ((mode & 3) == 0) {
@@ -1697,11 +1718,33 @@ static u_long *PacketFromNoting(u_long *node, int *inHud)
 }
 
 /* A packet of the table, the HUD's drawn as placed (hudPackets). */
+#ifdef PORT_DUAL_SCREEN
+/* A second screen: a race's HUD packets are drawn there (gpu_renderer.c reads psxHudLayer while one is drawn) */
+int psxHudLayer;
+int psxHudUpscaled; /* a packet drawn at 3x its texels (the bottom screen's weapon) */
+static int HudUpscaled(const u_long *node);
+static int raceTables[2]; /* PsxRaceTables: the frame being built's, the tables drawn's */
+static int RaceTablesDrawn(void);
+static int HudKeptTop(const u_long *node);
+static int HudOnBottom(const u_long *node);
+#endif
+
 static void SubmitNode(u_long *node, int inHud)
 {
     hudPackets = inHud && !SceneSprite(node);
+#ifdef PORT_DUAL_SCREEN
+    {
+        static int off = -1;
+        if (off < 0) off = SDL_getenv("WIPEOUT_HUD_TOP") != NULL; /* (test: the HUD drawn on top as before) */
+        psxHudLayer = !off && hudPackets && RaceTablesDrawn() && GpuHudBottom() && HudOnBottom(node) && !HudKeptTop(node);
+    }
+    psxHudUpscaled = psxHudLayer && HudUpscaled(node);
+#endif
     Submit((const uint32_t *)(node + 1), (int)(*node >> 24));
     hudPackets = 0;
+#ifdef PORT_DUAL_SCREEN
+    psxHudLayer = psxHudUpscaled = 0;
+#endif
 }
 
 /* On the console DrawOTag returns at once and the DMA reads each packet only
@@ -1935,6 +1978,85 @@ void PortHudInPlace(void)
     inPlace[0] = 1;
 }
 
+#ifdef PORT_DUAL_SCREEN
+/* the frame being built is a race's (PortInfoRaceDrawn) */
+void PsxRaceTables(void)
+{
+    raceTables[0] = 1;
+}
+
+static int RaceTablesDrawn(void)
+{
+    return raceTables[1];
+}
+
+/* HUD packets that stay on the top screen (the speedometer and its number), and those drawn upscaled (the weapon):
+   the frame being built's ranges, and those of the tables drawn */
+#define TOP_RANGES 16
+typedef struct {
+    const char *start, *end;
+} HudRange;
+static HudRange topRanges[2][TOP_RANGES], upRanges[2][TOP_RANGES], bottomRanges[2][TOP_RANGES];
+static int topCount[2], upCount[2], bottomCount[2];
+
+static void AddHudRange(HudRange *ranges, int *count, const void *start, const void *end)
+{
+    if (*count < TOP_RANGES && end > start) {
+        ranges[*count].start = (const char *)start;
+        ranges[(*count)++].end = (const char *)end;
+    }
+}
+
+static int InHudRanges(const HudRange *ranges, int count, const u_long *node)
+{
+    for (int i = 0; i < count; i++) {
+        if ((const char *)node >= ranges[i].start && (const char *)node < ranges[i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void PsxHudKeepTop(const void *start, const void *end)
+{
+    AddHudRange(topRanges[0], &topCount[0], start, end);
+}
+
+/* the race's alerts (autopilot, wrong way, perfect lap, overtaking): on the top screen, where they are seen */
+void PsxHudKeepTopCentre(const void *start, const void *end)
+{
+    AddHudRange(topRanges[0], &topCount[0], start, end);
+}
+
+/* What goes to the bottom screen: only what the race HUD's code drew (PsxHudBottom: its text, the weapon, the music
+   panel), not all of the HUD's entry of the table (the game puts its smoke, trails, flashes, pause menu and results
+   there too: they stay on the race's screen) */
+void PsxHudBottom(const void *start, const void *end)
+{
+    AddHudRange(bottomRanges[0], &bottomCount[0], start, end);
+}
+
+static int HudOnBottom(const u_long *node)
+{
+    return InHudRanges(bottomRanges[1], bottomCount[1], node);
+}
+
+void PsxHudUpscale(const void *start, const void *end)
+{
+    AddHudRange(upRanges[0], &upCount[0], start, end);
+}
+
+static int HudUpscaled(const u_long *node)
+{
+    return InHudRanges(upRanges[1], upCount[1], node);
+}
+
+static int HudKeptTop(const u_long *node)
+{
+    return InHudRanges(topRanges[1], topCount[1], node);
+}
+#endif
+
 void PortHudCentred(const void *start, const void *end)
 {
     if (centredCount[0] < CENTRED_RANGES && end > start) {
@@ -2115,6 +2237,20 @@ void PsxUpcomingTables(u_long *table, u_long *second, u_long *hudFirst, DRAWENV 
     centredCount[0] = 0;
     inPlace[1] = inPlace[0];
     inPlace[0] = 0;
+#ifdef PORT_DUAL_SCREEN
+    raceTables[1] = raceTables[0];
+    raceTables[0] = 0;
+    memcpy(topRanges[1], topRanges[0], sizeof(topRanges[0]));
+    topCount[1] = topCount[0];
+    topCount[0] = 0;
+    memcpy(upRanges[1], upRanges[0], sizeof(upRanges[0]));
+    upCount[1] = upCount[0];
+    upCount[0] = 0;
+    memcpy(bottomRanges[1], bottomRanges[0], sizeof(bottomRanges[0]));
+    bottomCount[1] = bottomCount[0];
+    bottomCount[0] = 0;
+    GpuHudNewTables(raceTables[1]); /* (the bottom screen's HUD is drawn again from the next HUD packet) */
+#endif
     if (loadingPending) {
         loadingTable = table;
         loadingPending = 0;

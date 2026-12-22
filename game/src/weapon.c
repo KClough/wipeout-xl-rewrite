@@ -2812,6 +2812,11 @@ void UpdateFadeScreen(void)
     u_char blue;
 
     SetTile(&fadeTile[CurrentScreen]);
+#ifdef PORT_DUAL_SCREEN
+    /* Port: a flash of the picture (lightning, smart bomb, shield), not of the HUD: with a second screen the HUD's entry of
+       the table goes to the bottom screen, and the flash with it */
+    PortSceneRange(fadeTile, 2 * sizeof(TILE));
+#endif
     SetSemiTrans(&fadeTile[CurrentScreen], 1);
     SetDrawMode(&fadedrm[CurrentScreen], 1, 1, GetTPage(0, 1, 0, 0) & 0xFFFF, 0);
     if (fadeRed + fadeAmount < 256) {

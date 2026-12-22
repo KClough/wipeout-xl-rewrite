@@ -118,6 +118,13 @@ void GpuWriteFramebuffer(int x, int y, int w, int h);
 void GpuMoveFramebuffer(int x, int y, int w, int h, int toX, int toY);
 /* Finishes the frame's drawing (before presenting). */
 void GpuFlush(void);
+#ifdef PORT_DUAL_SCREEN
+/* A second screen for a race's HUD (gpu_renderer.c): whether it is open, and the tables about to be drawn
+   (libgpu.c: a race's or not), from whose first HUD packet the HUD is drawn afresh */
+int GpuHudBottom(void);
+void GpuHudNewTables(int race);
+extern int psxHudLayer, psxHudUpscaled;
+#endif
 /* The window's framebuffer, when it is not 0 (iOS: SDL's view draws into one of its own). */
 void GpuSetWindowFramebuffer(unsigned int number);
 /* Clears the window to a colour, its framebuffer bound for drawing over (the start-up's messages, DebugUiSplash). */

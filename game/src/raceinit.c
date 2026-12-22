@@ -1,4 +1,7 @@
 #include "raceinit.h"
+#ifdef __linux__
+#include <time.h>
+#endif
 #include "ayrace.h"
 #include "track.h"
 #include "racectrl.h"
@@ -318,6 +321,16 @@ void InitShufflePlay(void)
     int  selectedTrack;
 
     randSeed = GsGetVcount() ^ 0x12345678;
+#ifdef __linux__
+    {
+        /* Port: the console's scanline count when the playlist was shuffled varied with the disc's timing, so each
+           power-on started on another song; here the emulated count is the same every time (the same first song
+           every boot): the clock is mixed in */
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        randSeed ^= (unsigned int)now.tv_nsec ^ (unsigned int)now.tv_sec * 2654435761u;
+    }
+#endif
     trackCount = cdMusicCount - 1;
     clearIndex = 0;
     if (trackCount > 0) {

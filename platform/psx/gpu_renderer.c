@@ -38,6 +38,7 @@
 #include <SDL3/SDL.h>
 #include "../render/state.h"
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -90,6 +91,28 @@ static int picturesWithoutMenu = 1000;         /* ... and new pictures in a row 
 static int backdropNext;                       /* the primitive being drawn is a menu's backdrop (GpuBackdrop) */
 static int uniformOrigin;
 
+#ifdef PORT_DUAL_SCREEN
+/* A second screen (video.c's bottom window): a race's HUD packets (libgpu.c's psxHudLayer) are drawn into a
+   framebuffer of their own, as big as video memory's, at the places the game puts them; the bottom screen shows the
+   area of it that matches the picture shown, over the bottom's background colour. */
+#define HUD_BACKGROUND 0x000042FFu /* (RGBA) the menus' dark blue, 0,0,66 */
+static RgHandle hudFramebuffer, hudColour, hudDepth;
+static int hudLayer;         /* the batch is the HUD's (drawn into hudFramebuffer) */
+static int hudClearPending;  /* new race tables: their first HUD packet clears the HUD's area first */
+static struct {
+    int x, y, w, h, valid;
+} hudAreas[2];               /* the areas the HUD was drawn for (the two draw buffers) */
+static int hudNext;
+static int hudLast; /* the area the HUD was last drawn for */
+static uint32_t bottomWanted, bottomShown = 0xFFFFFFFFu; /* PortBottomColour's for the frame being built */
+static int titleSeen;        /* until the title screen the bottom stays black */
+static int bottomStale = 1;  /* the bottom screen needs drawing again (a new picture) */
+int PortBottomOpen(int *width, int *height); /* video.c: the bottom window (made current when width given) */
+void PortBottomShow(void);                    /* ... shown, and the top window current again */
+static RgHandle DepthFor(int width, int height);
+static void Flush(void);
+#endif
+
 /* A batch of triangles drawn with one blending state. What else a primitive's draw state says
    (texture page, palette, texture window, colour depth) goes with each vertex, so that primitives of
    different textures, which the ordering tables interleave, are drawn together. */
@@ -109,6 +132,30 @@ typedef struct DrawRange {
 static BatchVertex *queuedVertices;
 static DrawRange *queuedRanges;
 static int queuedCount, queuedCapacity, rangeCount, rangeCapacity;
+#ifdef PORT_DUAL_SCREEN
+/* The HUD's batches (hudLayer) wait in a queue of their own and are drawn into hudFramebuffer together when the
+   queued batches are submitted: switching framebuffers at each change between HUD and race packets (some 8 times a
+   picture) made a tiled GPU store and reload the race's picture each time (60 down to 53 pictures a second at 1x) */
+static struct {
+    BatchVertex *vertices;
+    DrawRange *ranges;
+    int count, capacity, rangeCount, rangeCapacity;
+} hudQueue;
+static int hudTablesDrawn, hudQueuedSinceTables; /* the tables' HUD drawn once already (by a whole pass) */
+static int hudClearArea[4], hudClearNeeded; /* the HUD's area, cleared before its queue is drawn */
+static int hudDrawArea[4];
+
+static void SwapHudQueue(void)
+{
+    BatchVertex *v = queuedVertices; DrawRange *r = queuedRanges; int t;
+    queuedVertices = hudQueue.vertices; hudQueue.vertices = v;
+    queuedRanges = hudQueue.ranges; hudQueue.ranges = r;
+    t = queuedCount; queuedCount = hudQueue.count; hudQueue.count = t;
+    t = queuedCapacity; queuedCapacity = hudQueue.capacity; hudQueue.capacity = t;
+    t = rangeCount; rangeCount = hudQueue.rangeCount; hudQueue.rangeCount = t;
+    t = rangeCapacity; rangeCapacity = hudQueue.rangeCapacity; hudQueue.rangeCapacity = t;
+}
+#endif
 static void SubmitRanges(void);
 
 #define DECODED_PAGES 256
@@ -177,6 +224,182 @@ static RgHandle DepthFor(int width, int height)
     RgClear(RG_DEPTH_BUFFER_BIT);
     return depth;
 }
+
+#ifdef PORT_DUAL_SCREEN
+static void CreateHudFramebuffer(void)
+{
+    if (!PortBottomOpen(NULL, NULL)) return;
+    if (hudFramebuffer) {
+        RgDeleteFramebuffers(1, &hudFramebuffer);
+        RgDeleteTextures(1, &hudColour);
+        RgDeleteRenderbuffers(1, &hudDepth);
+    }
+    RgGenTextures(1, &hudColour);
+    RgBindTexture(RG_TEXTURE_2D, hudColour);
+    RgTexImage2D(RG_TEXTURE_2D, 0, RG_RGBA8, VRAM_WIDTH * scale, VRAM_HEIGHT * scale, 0, RG_RGBA, RG_UNSIGNED_BYTE,
+                 NULL);
+    RgTexParameteri(RG_TEXTURE_2D, RG_TEXTURE_MIN_FILTER, RG_LINEAR);
+    RgTexParameteri(RG_TEXTURE_2D, RG_TEXTURE_MAG_FILTER, RG_LINEAR);
+    RgGenFramebuffers(1, &hudFramebuffer);
+    RgBindFramebuffer(RG_FRAMEBUFFER, hudFramebuffer);
+    RgFramebufferTexture2D(RG_FRAMEBUFFER, RG_COLOR_ATTACHMENT0, RG_TEXTURE_2D, hudColour, 0);
+    hudDepth = DepthFor(VRAM_WIDTH * scale, VRAM_HEIGHT * scale);
+    if (RgCheckFramebufferStatus(RG_FRAMEBUFFER) != RG_FRAMEBUFFER_COMPLETE) {
+        SDL_Log("HUD framebuffer incomplete at scale %d", scale);
+    }
+    hudAreas[0].valid = hudAreas[1].valid = 0;
+}
+
+int GpuHudBottom(void)
+{
+    return hudFramebuffer != 0;
+}
+
+/* hud.c's and effects.c's layout for the bottom screen: while it is open */
+int PortHudBottom(void)
+{
+    return hudFramebuffer != 0;
+}
+
+void GpuHudNewTables(int race)
+{
+    /* the bottom's HUD drawn for every n-th frame (WIPEOUT_BOTTOM_EVERY): at 60 pictures a second every other one
+       (15 a second), which left the GPU the time for the race (52-57 pictures a second with each one, 60 with every
+       other); at the console's 30, each one */
+    static int count;
+    const char *e = SDL_getenv("WIPEOUT_BOTTOM_EVERY");
+    int every = e ? SDL_max(SDL_atoi(e), 1) : portSettings.frameRate == FRAME_RATE_CONSOLE ? 1 : 2;
+    hudTablesDrawn = hudQueuedSinceTables = 0;
+    if (race && every > 1 && count++ % every) {
+        hudTablesDrawn = 1; /* (these tables' HUD not drawn: the bottom keeps the last one) */
+        hudClearPending = 0;
+        return;
+    }
+    if (!race) {
+        hudAreas[0].valid = hudAreas[1].valid = 0;
+    }
+    hudClearPending = race;
+}
+
+static uint32_t BottomColour(void)
+{
+    return !titleSeen ? 0x000000FFu : bottomWanted ? bottomWanted : HUD_BACKGROUND;
+}
+
+/* the bottom screen's background when not the HUD's blue: black under the title, the loading screens' blue (main.c,
+   progress.c, menus.c call it each frame) */
+void PortBottomColour(unsigned int rgba)
+{
+    bottomWanted = rgba;
+}
+
+/* the title screen is up (main.c): from now on the bottom screen takes its colours */
+void PortTitleSeen(void)
+{
+    titleSeen = 1;
+}
+
+static void ClearColour(uint32_t c)
+{
+    RgClearColor((c >> 24) / 255.0f, ((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, 1.0f);
+}
+
+/* the first HUD packet of a race's tables: the HUD's area (the draw area, a draw buffer) cleared to the background */
+static void ClearHud(void)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        if (hudAreas[i].valid && hudAreas[i].x == areaX && hudAreas[i].y == areaY) break;
+    }
+    if (i == 2) {
+        i = hudNext;
+        hudNext ^= 1;
+    }
+    hudAreas[i].x = areaX, hudAreas[i].y = areaY, hudAreas[i].w = areaW, hudAreas[i].h = areaH;
+    hudAreas[i].valid = 1;
+    hudLast = i;
+    if (hudQueue.rangeCount) SubmitRanges(); /* (the last tables' HUD first, then this one's area cleared) */
+    hudClearArea[0] = areaX, hudClearArea[1] = areaY, hudClearArea[2] = areaW, hudClearArea[3] = areaH;
+    hudClearNeeded = 1;
+    hudClearPending = 0;
+}
+
+/* Tests: WIPEOUT_SHOT_DIR saves the window bound for drawing as <dir>/<name>-<n>.ppm every 300th call */
+static void DebugShot(const char *name, int width, int height)
+{
+    static const char *dir;
+    static int checked;
+    static int counts[2];
+    int which = name[0] == 'b';
+    char path[512];
+    uint8_t *pixels;
+    FILE *f;
+
+    if (!checked) dir = SDL_getenv("WIPEOUT_SHOT_DIR"), checked = 1;
+    if (!dir || counts[which]++ % 300 != 150) return;
+    pixels = SDL_malloc((size_t)width * height * 4);
+    if (!pixels) return;
+    RgReadPixels(0, 0, width, height, RG_RGBA, RG_UNSIGNED_BYTE, pixels);
+    SDL_snprintf(path, sizeof(path), "%s/%s-%d.ppm", dir, name, counts[which] / 300);
+    if ((f = fopen(path, "wb"))) {
+        fprintf(f, "P6\n%d %d\n255\n", width, height);
+        for (int y = height - 1; y >= 0; y--)
+            for (int x = 0; x < width; x++) fwrite(pixels + ((size_t)y * width + x) * 4, 1, 3, f);
+        fclose(f);
+    }
+    SDL_free(pixels);
+}
+
+/* The bottom screen after a picture of (x, y, w, h): the HUD drawn for that area, else the background */
+static void PresentBottom(int x, int y, int w, int h)
+{
+    int width, height, outW, outH, outX, outY, i;
+    uint32_t c = BottomColour();
+
+    static int skip = -1;
+    if (skip < 0) skip = SDL_getenv("WIPEOUT_BOTTOM_SKIP") != NULL; /* (test: the bottom never drawn) */
+    if (skip) return;
+    for (i = 0; i < 2; i++) {
+        if (hudAreas[i].valid && hudAreas[i].x == x && hudAreas[i].y == y) break;
+    }
+    if (i == 2 && (hudAreas[0].valid || hudAreas[1].valid)) {
+        /* (a race's picture whose HUD was not drawn, WIPEOUT_BOTTOM_EVERY: the last HUD drawn) */
+        i = hudLast;
+        x = hudAreas[i].x, y = hudAreas[i].y;
+    }
+    bottomWanted = 0;
+    if (i == 2 && c == bottomShown) return;        /* (the same background) */
+    if (i < 2 && !bottomStale) return;              /* (the same HUD) */
+    if (!PortBottomOpen(&width, &height)) return;
+    RgBindFramebuffer(RG_DRAW_FRAMEBUFFER, 0);
+    RgDisable(RG_SCISSOR_TEST);
+    RgViewport(0, 0, width, height);
+    outH = height;
+    outW = height * 4 / 3;
+    if (outW > width) {
+        outW = width;
+        outH = width * 3 / 4;
+    }
+    outX = (width - outW) / 2;
+    outY = (height - outH) / 2;
+    if (!(i < 2 && w > 0 && h > 0 && outW == width && outH == height)) {
+        ClearColour(c); /* (not under a HUD that covers the screen: a GPU pass of its own on this panel's size) */
+        RgClear(RG_COLOR_BUFFER_BIT);
+    }
+    if (i < 2 && w > 0 && h > 0) {
+        RgBindFramebuffer(RG_READ_FRAMEBUFFER, hudFramebuffer);
+        /* (a window's rows count up from the bottom; the bottom panel's KMS buffer is read from the top) */
+        RgBlitFramebuffer(x * scale, y * scale, (x + w) * scale, (y + h) * scale, outX, outY, outX + outW,
+                          outY + outH, RG_COLOR_BUFFER_BIT, RG_LINEAR);
+    }
+    bottomShown = i < 2 ? 0xFFFFFFFFu : c;
+    bottomStale = 0;
+    RgBindFramebuffer(RG_READ_FRAMEBUFFER, 0);
+    DebugShot("bottom", width, height);
+    PortBottomShow();
+}
+#endif
 
 static int CreateFramebuffer(void)
 {
@@ -287,6 +510,10 @@ int GpuInit(void)
     if (!CreateFramebuffer()) {
         return 0;
     }
+#ifdef PORT_DUAL_SCREEN
+    CreateHudFramebuffer();
+    RgBindFramebuffer(RG_FRAMEBUFFER, framebuffer);
+#endif
     RgViewport(0, 0, VRAM_WIDTH * scale, VRAM_HEIGHT * scale);
     RgClearColor(0, 0, 0, 1);
     RgClear(RG_COLOR_BUFFER_BIT);
@@ -319,6 +546,9 @@ void GpuVramChanged(int x, int y, int w, int h)
         bottom = VRAM_HEIGHT;
     }
     PagesChanged(x, y, right - x, bottom - y);
+    { static int logged = -1; if (logged < 0) logged = SDL_getenv("WIPEOUT_UPLOAD_LOG") ? 0 : 100000;
+      if (logged < 3000) { logged++; fprintf(stderr, "vramchanged %d %d %d %d field %llu\n", x, y, right - x, bottom - y,
+                                               (unsigned long long)PsxFieldCount()); } }
     if (!vramDirty) {
         dirtyLeft = x;
         dirtyTop = y;
@@ -563,6 +793,17 @@ void GpuBackdrop(int on)
 /* The framebuffer the next primitives go to, its viewport and the draw area's scissor. */
 static void BindTarget(void)
 {
+#ifdef PORT_DUAL_SCREEN
+    if (hudLayer) {
+        RgBindFramebuffer(RG_FRAMEBUFFER, hudFramebuffer);
+        RgViewport(0, 0, VRAM_WIDTH * scale, VRAM_HEIGHT * scale);
+        RgEnable(RG_SCISSOR_TEST);
+        RgScissor(hudDrawArea[0] * scale, hudDrawArea[1] * scale, hudDrawArea[2] * scale, hudDrawArea[3] * scale);
+        RgUniform2f(uniformTarget, (float)VRAM_WIDTH, (float)VRAM_HEIGHT);
+        RgUniform2f(uniformOrigin, 0.0f, 0.0f);
+        return;
+    }
+#endif
     if (areaWide) {
         /* a draw area across the screen reaches over the sides as well: a race's scene, and in a menu what fills
            them and the panels that slide out to the window's edges and back */
@@ -722,14 +963,57 @@ static void DecodeBatch(void)
     }
 }
 
+/* Whether the batch samples the changed area of video memory: its texture pages and palettes.
+   The game loads a whole screen into its next draw buffer every frame, which no texture reads;
+   uploading it only when a batch samples it saves a GPU wait (Mali) or a whole-texture copy each
+   frame. Queued batches that didn't sample it are unaffected by a later upload. */
+static int BatchSamplesDirty(void)
+{
+    int w, h;
+
+    if (dirtyRight <= dirtyLeft) return 1;
+    w = dirtyRight - dirtyLeft; h = dirtyBottom - dirtyTop;
+    for (int i = 0; i < batchCount; i += 3) {
+        const BatchVertex *v = &batch[i];
+        if (!v->mode[0]) continue;
+        if (WrappedOverlap(v->texture[0], v->mode[2] == 0 ? 64 : v->mode[2] == 1 ? 128 : 256, dirtyLeft, w) &&
+            WrappedOverlap(v->texture[1], 256, dirtyTop, h)) return 1;
+        if (v->mode[2] < 2 && WrappedOverlap(v->texture[2], v->mode[2] ? 256 : 16, dirtyLeft, w) &&
+            WrappedOverlap(v->texture[3], 1, dirtyTop, h)) return 1;
+    }
+    return 0;
+}
+
+static void QueueBatch(void);
 static void FlushBatch(void)
 {
-    DrawRange *range;
-
     if (!batchCount) {
         return;
     }
-    UploadVram();
+#ifdef PORT_DUAL_SCREEN
+    if (hudLayer) {
+        if (hudTablesDrawn) { /* (the same tables drawn again, between frames: their HUD is on the bottom already) */
+            batchCount = 0;
+            return;
+        }
+        hudQueuedSinceTables = 1;
+        hudDrawArea[0] = areaX, hudDrawArea[1] = areaY, hudDrawArea[2] = areaW, hudDrawArea[3] = areaH;
+        SwapHudQueue();
+        QueueBatch();
+        SwapHudQueue();
+        if (hudQueue.count >= 131072) SubmitRanges();
+        return;
+    }
+#endif
+    QueueBatch();
+    if (queuedCount >= 131072) SubmitRanges();
+}
+
+static void QueueBatch(void)
+{
+    DrawRange *range;
+
+    if (vramHighDirty || (vramDirty && BatchSamplesDirty())) UploadVram();
     DecodeBatch();
     if (queuedCount + batchCount > queuedCapacity) {
         queuedCapacity = SDL_max(queuedCapacity * 2, queuedCount + batchCount);
@@ -748,7 +1032,6 @@ static void FlushBatch(void)
     memcpy(queuedVertices + queuedCount, batch, (size_t)batchCount * sizeof(*batch));
     queuedCount += batchCount;
     batchCount = 0;
-    if (queuedCount >= 131072) SubmitRanges();
 }
 
 typedef struct DrawCommand {
@@ -825,7 +1108,40 @@ static void AppendCommand(DrawCommand *pending, DrawCommand next, int *pass, int
     }
 }
 
+static void SubmitQueue(void);
 static void SubmitRanges(void)
+{
+#ifdef PORT_DUAL_SCREEN
+    int layer = hudLayer;
+    hudLayer = 0;
+    SubmitQueue();
+    if (hudQueue.rangeCount || hudClearNeeded) {
+        extern unsigned long long portGlStats[3][3];
+        portGlStats[2][0] += 1000000; /* (test: HUD passes, in the timing log's read count / 1e6) */
+        hudLayer = 1;
+        SwapHudQueue();
+        if (hudClearNeeded) {
+            RgBindFramebuffer(RG_FRAMEBUFFER, hudFramebuffer);
+            RgEnable(RG_SCISSOR_TEST);
+            RgScissor(hudClearArea[0] * scale, hudClearArea[1] * scale, hudClearArea[2] * scale,
+                      hudClearArea[3] * scale);
+            ClearColour(BottomColour());
+            RgDepthMask(RG_TRUE);
+            RgClear(RG_COLOR_BUFFER_BIT | RG_DEPTH_BUFFER_BIT);
+            RgDisable(RG_SCISSOR_TEST);
+            hudClearNeeded = 0;
+        }
+        SubmitQueue();
+        SwapHudQueue();
+        bottomStale = 1; /* (the bottom screen shows it at the next picture) */
+    }
+    hudLayer = layer;
+#else
+    SubmitQueue();
+#endif
+}
+
+static void SubmitQueue(void)
 {
     DrawCommand pending = {0};
     int previousPass = -1, previousBlend = -1, depthNoted = 0;
@@ -911,6 +1227,9 @@ void GpuFlush(void)
 void GpuInterpolating(int on)
 {
     Flush();
+#ifdef PORT_DUAL_SCREEN
+    if (hudQueuedSinceTables) hudTablesDrawn = 1; /* (a whole pass of the tables ended: its HUD is complete) */
+#endif
     interpolatingDraw = on;
 }
 
@@ -1059,6 +1378,13 @@ static void FindHd(const GpuDrawState *state, const GpuVertex *vertices, int cou
 
 static void Begin(const GpuDrawState *state, int vertices)
 {
+#ifdef PORT_DUAL_SCREEN
+    if (psxHudLayer != hudLayer) {
+        FlushBatch(); /* (the batch so far to its own queue: race or HUD) */
+        hudLayer = psxHudLayer;
+        if (hudLayer && hudClearPending) ClearHud();
+    }
+#endif
     if (batchCount && (!SameState(state, &batchState) || batchCount + vertices > BATCH_VERTICES ||
                        (state->textured && state->semi == 2))) {
         FlushBatch();
@@ -1642,8 +1968,14 @@ static void BlitPicture(int wide, int left, int top, int right, int bottom, RgHa
 static void Present(int x, int y, int w, int h, int interpolated)
 {
     int width, height, outW, outH, outX, outY;
+#ifdef PORT_DUAL_SCREEN
+    int fresh = drawnSincePresent && !interpolated;
+#endif
 
     Flush();
+#ifdef PORT_DUAL_SCREEN
+    if (hudQueuedSinceTables) hudTablesDrawn = 1;
+#endif
     if (interpolated) {
         PortVideoBetweenFrames();
     }
@@ -1698,7 +2030,24 @@ static void Present(int x, int y, int w, int h, int interpolated)
         }
     }
     RgBindFramebuffer(RG_FRAMEBUFFER, windowFramebuffer);
+#ifdef PORT_DUAL_SCREEN
+    DebugShot("top", width, height);
+#endif
     PortVideoPresent();
+#ifdef PORT_DUAL_SCREEN
+    if (hudFramebuffer) {
+        extern void PortBottomCommit(void);
+        extern unsigned long long portGlStats[3][3];
+        Uint64 t0 = SDL_GetTicksNS();
+        PortBottomCommit(); /* (the bottom's picture drawn last time, sent to the GPU by the swap) */
+        Uint64 t1 = SDL_GetTicksNS();
+        bottomStale |= fresh;
+        PresentBottom(x, y, w, h);
+        Uint64 t2 = SDL_GetTicksNS();
+        portGlStats[1][2] += t1 - t0; /* (test: the bottom's flip in up_ms, its drawing in rd_ms) */
+        portGlStats[2][2] += t2 - t1;
+    }
+#endif
     AfterPicture();
 }
 
@@ -1738,6 +2087,9 @@ static void SetScale(int newScale)
         RgDeleteTextures(1, &oldColour);
         RgDeleteRenderbuffers(1, &oldDepth);
     }
+#ifdef PORT_DUAL_SCREEN
+    if (hudFramebuffer) CreateHudFramebuffer();
+#endif
     RgBindFramebuffer(RG_FRAMEBUFFER, framebuffer);
     SetWideMargin(margin);
     HdTexSetScale(scale);

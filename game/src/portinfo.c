@@ -16,6 +16,12 @@ static uint64_t raceFrame; /* the game frame the race was last drawn in, + 1 (0:
 void PortInfoRaceDrawn(void)
 {
     raceFrame = PortGameFrames() + 1;
+#ifdef PORT_DUAL_SCREEN
+    {
+        extern void PsxRaceTables(void);
+        PsxRaceTables(); /* Port: a second screen shows the race's HUD on the bottom screen */
+    }
+#endif
 }
 
 static const char *RaceTypeName(void)

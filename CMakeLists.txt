@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(wipeoutxl C CXX)
+# Linux handhelds with OpenGL ES 3 only (no desktop GL): the Android build's GL path, no update check
+option(WIPEOUT_GLES "Linux: OpenGL ES 3 instead of desktop OpenGL 3.3" OFF)
+if(WIPEOUT_GLES)
+    add_compile_definitions(PORT_DUAL_SCREEN) # a second screen for the race HUD (gpu_renderer.c, video.c)
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
@@ -100,7 +105,7 @@ if(APPLE)
     enable_language(OBJC)
     list(APPEND PLATFORM_TOP_SOURCES ${CMAKE_SOURCE_DIR}/platform/update_http_apple.m)
     set_source_files_properties(platform/update_http_apple.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-elseif(NOT WIN32 AND NOT ANDROID AND NOT EMSCRIPTEN)
+elseif(NOT WIN32 AND NOT ANDROID AND NOT EMSCRIPTEN AND NOT WIPEOUT_GLES)
     find_package(CURL REQUIRED)
 endif()
 # The native driver is shared by both game instances. All mutable device state
@@ -258,7 +263,7 @@ function(port_platform_target name)
         target_link_libraries(${name} PRIVATE "-framework Foundation")
     elseif(WIN32)
         target_link_libraries(${name} PRIVATE winhttp)
-    elseif(NOT ANDROID AND NOT EMSCRIPTEN)
+    elseif(NOT ANDROID AND NOT EMSCRIPTEN AND NOT WIPEOUT_GLES)
         target_link_libraries(${name} PRIVATE CURL::libcurl)
         target_compile_definitions(${name} PRIVATE PORT_HAVE_CURL)
     endif()
@@ -274,6 +279,9 @@ function(port_platform_target name)
         target_link_libraries(${name} PRIVATE GLESv3 android log)
     elseif(APPLE)
         target_link_libraries(${name} PRIVATE "-framework OpenGL" objc) # objc: App Nap off for the link (link.c)
+    elseif(WIPEOUT_GLES)
+        target_link_libraries(${name} PRIVATE GLESv2)
+        target_compile_definitions(${name} PRIVATE PORT_GLES)
     elseif(WIN32)
         target_link_libraries(${name} PRIVATE opengl32)
         # one .exe, no MinGW runtime DLLs beside it, no console window; the test traces look the
@@ -295,7 +303,7 @@ endfunction()
 
 # Two players in one program (platform/second/): on the desktop the program holds a second copy of the game for
 # the second player. The web and phones have none.
-if(NOT EMSCRIPTEN AND NOT IOS AND NOT ANDROID)
+if(NOT EMSCRIPTEN AND NOT IOS AND NOT ANDROID AND NOT WIPEOUT_GLES)
     set(PORT_SECOND_GAME ON)
     # the first game's platform layer, as objects: the second game's copy is compiled under their names' own
     add_library(platform OBJECT ${PLATFORM_OWN_SOURCES})

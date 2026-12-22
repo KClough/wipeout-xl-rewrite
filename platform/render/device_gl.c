@@ -197,12 +197,25 @@ static void ReleaseImage(RenderDevice *d, uintptr_t p) {
         SDL_free(im);
     }
 }
+/* perf counters for the timing log: [0] uploads to arrays, [1] other uploads, [2] reads;
+   per kind: calls, bytes, ns */
+unsigned long long portGlStats[3][3];
 static int Upload(RenderDevice *d, uintptr_t p, RenderRect r, int layer, const void *pixels,
                   size_t rowBytes) {
+    unsigned long long statStart = SDL_GetTicksNS();
     ((GlDevice *)d->data)->valid = 0;
     GlImage *im = Image(p);
     GLenum target = im->desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
     int bpp = im->desc.format == RENDER_R16_UINT ? 2 : 4;
+    /* Mali (Panfrost): updating a texture the GPU still reads makes the driver copy the whole
+       texture first (about 265 ms for the 32 MiB page cache, 18 ms for video memory). Waiting for
+       the GPU instead lets it write in place. WIPEOUT_UPLOAD_FINISH=0 turns this off. */
+    static int finishFirst = -1;
+    if (finishFirst < 0) {
+        const char *v = SDL_getenv("WIPEOUT_UPLOAD_FINISH");
+        finishFirst = v ? SDL_atoi(v) != 0 : 1;
+    }
+    if (finishFirst) glFinish();
     glBindTexture(target, im->name);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(rowBytes / bpp));
@@ -213,6 +226,10 @@ static int Upload(RenderDevice *d, uintptr_t p, RenderRect r, int layer, const v
         glTexSubImage2D(target, 0, r.x, r.y, r.w, r.h, ImageFormat(im->desc.format),
                         ImageType(im->desc.format), pixels);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    {
+        unsigned long long *st = portGlStats[im->desc.layers > 1 ? 0 : 1];
+        st[0]++; st[1] += (unsigned long long)r.w * r.h * bpp; st[2] += SDL_GetTicksNS() - statStart;
+    }
     /* Validated rectangles/formats come from the shared renderer. Polling the
        driver after every upload forces WebGL command-stream synchronization.
        Allocation and shader errors are still checked on their cold paths. */
@@ -222,9 +239,11 @@ static int Upload(RenderDevice *d, uintptr_t p, RenderRect r, int layer, const v
     return glGetError() == GL_NO_ERROR;
 #endif
 }
+/* video.c's bottom screen: while set, the window's framebuffer is this one (a KMS buffer on the bottom panel) */
+unsigned int portWindowFramebufferOverride;
 static void Target(GlDevice *g, RenderTarget t, GLenum which) {
     if (t.window) {
-        glBindFramebuffer(which, g->windowFramebuffer);
+        glBindFramebuffer(which, portWindowFramebufferOverride ? portWindowFramebufferOverride : g->windowFramebuffer);
         return;
     }
     glBindFramebuffer(which, which == GL_READ_FRAMEBUFFER ? g->readFramebuffer : g->framebuffer);
@@ -238,10 +257,13 @@ static void Target(GlDevice *g, RenderTarget t, GLenum which) {
 }
 static int Read(RenderDevice *d, RenderTarget target, RenderRect r, RenderFormat format,
                 void *pixels) {
+    unsigned long long statStart = SDL_GetTicksNS();
     ((GlDevice *)d->data)->valid = 0;
     Target(d->data, target, GL_READ_FRAMEBUFFER);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(r.x, r.y, r.w, r.h, ImageFormat(format), ImageType(format), pixels);
+    portGlStats[2][0]++; portGlStats[2][1] += (unsigned long long)r.w * r.h * 4;
+    portGlStats[2][2] += SDL_GetTicksNS() - statStart;
     return glGetError() == GL_NO_ERROR;
 }
 static void Mipmaps(RenderDevice *d, uintptr_t p) {
