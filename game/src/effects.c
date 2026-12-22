@@ -1927,6 +1927,9 @@ void DrawWeaponIcons(POLY_FT4 *icons, Texture **textures, ShipData *ship)
         }
         if (big) {
             extern void PsxHudUpscale(const void *start, const void *end);
+            extern void PsxHudBottom(const void *start, const void *end);
+            PsxHudBottom(quads[0], quads[0] + 1); /* (the bottom screen's: libgpu.c) */
+            PsxHudBottom(quads[1], quads[1] + 1);
             PsxHudUpscale(quads[0], quads[0] + 1); /* (their textures drawn upscaled: gpu_3ds.c) */
             PsxHudUpscale(quads[1], quads[1] + 1);
         }

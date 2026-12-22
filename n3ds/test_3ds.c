@@ -19,6 +19,86 @@ static FILE *logFile;
 static u64 lastTick;
 static double sum, worst;
 
+/* The logs (trace.txt, log.txt) without stalls: a line goes to memory, and a thread of the lowest priority on the third
+   core writes them out about once a second. Each line flushed straight to the card had cost the game ~80 ms in a burst
+   each second, and a log growing into a new cluster of a big card stopped it for 2 s every half minute: now only the
+   writer waits for that (the memory holds half a minute of lines). (Making the files full size at the start instead
+   hung the start for minutes on a big card: each cluster found is that slow.) */
+#define LOG_BYTES (64 * 1024)
+#define LOG_FILE_BYTES (16 * 1024 * 1024)   /* (a bound) */
+static struct {
+    FILE *file;
+    size_t len, written;
+    unsigned dropped;
+    char data[LOG_BYTES];
+} logs[2];   /* 0 trace.txt, 1 log.txt */
+static LightLock logLock;
+static Thread logThread;
+
+static FILE *LogOpen(const char *path)
+{
+    return fopen(path, "w");
+}
+
+static void LogWriter(void *arg)
+{
+    static char out[LOG_BYTES];
+    (void)arg;
+    for (;;) {
+        svcSleepThread(1000000000LL);
+        for (int i = 0; i < 2; i++) {
+            LightLock_Lock(&logLock);
+            size_t n = logs[i].len;
+            memcpy(out, logs[i].data, n);
+            logs[i].len = 0;
+            LightLock_Unlock(&logLock);
+            if (n && logs[i].file && logs[i].written + n <= LOG_FILE_BYTES) {
+                fwrite(out, 1, n, logs[i].file);
+                fflush(logs[i].file);
+                logs[i].written += n;
+            }
+        }
+    }
+}
+
+static void LogStart(void)
+{
+    LightLock_Init(&logLock);
+    logs[0].file = LogOpen(TEST_DIR "trace.txt");
+    logs[1].file = LogOpen(TEST_DIR "log.txt");
+    logThread = threadCreate(LogWriter, NULL, 16 * 1024, 0x3F, 2, true);
+    if (!logThread) {
+        logThread = threadCreate(LogWriter, NULL, 16 * 1024, 0x3F, 0, true);   /* (an old 3DS) */
+    }
+}
+
+/* (test runs' end: what is still in memory written now) */
+static void LogFlush(void)
+{
+    LightLock_Lock(&logLock);
+    for (int i = 0; i < 2; i++) {
+        if (logs[i].file && logs[i].len) {
+            fwrite(logs[i].data, 1, logs[i].len, logs[i].file);
+            fflush(logs[i].file);
+            logs[i].len = 0;
+        }
+    }
+    LightLock_Unlock(&logLock);
+}
+
+static void LogLine(int which, const char *text, size_t n)
+{
+    if (!logs[which].file) return;
+    LightLock_Lock(&logLock);
+    if (logs[which].len + n <= LOG_BYTES) {
+        memcpy(logs[which].data + logs[which].len, text, n);
+        logs[which].len += n;
+    } else {
+        logs[which].dropped++;
+    }
+    LightLock_Unlock(&logLock);
+}
+
 static void TestInit(void)
 {
     static const struct { const char *name; u32 key; } names[] = {
@@ -37,7 +117,8 @@ static void TestInit(void)
         if (profile) {
             fclose(profile);
             testOn = 1;
-            logFile = fopen(TEST_DIR "log.txt", "w");
+            LogStart();
+            logFile = logs[1].file;
             lastTick = svcGetSystemTick();
         }
         return;
@@ -65,14 +146,15 @@ static void TestInit(void)
     }
     fclose(f);
     testOn = 1;
-    logFile = fopen(TEST_DIR "log.txt", "w");
+    LogStart();
+    logFile = logs[1].file;
     lastTick = svcGetSystemTick();
 }
 
 /* test runs: a line per event, flushed (where a stall happens) */
 void N3dsTrace(const char *fmt, ...)
 {
-    static FILE *trace;
+    char line[512];
     va_list ap;
     if (!testInitDone) {
         TestInit();
@@ -80,20 +162,15 @@ void N3dsTrace(const char *fmt, ...)
     if (!testOn) {
         return;
     }
-    if (!trace) {
-        trace = fopen(TEST_DIR "trace.txt", "w");
-        if (!trace) return;
-    }
-    {
-        u32 tid = 0;
-        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-        fprintf(trace, "%.3f t%lu ", (double)svcGetSystemTick() / SYSCLOCK_ARM11, (unsigned long)tid);
-    }
+    u32 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    int n = snprintf(line, sizeof(line), "%.3f t%lu ", (double)svcGetSystemTick() / SYSCLOCK_ARM11, (unsigned long)tid);
     va_start(ap, fmt);
-    vfprintf(trace, fmt, ap);
+    n += vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
     va_end(ap);
-    fputc('\n', trace);
-    fflush(trace);
+    if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
+    line[n++] = '\n';
+    LogLine(0, line, (size_t)n);
 }
 
 u32 n3dsTestKeys(void)
@@ -205,8 +282,10 @@ void N3dsAfterPresent(void)
     frame++;
     if (frame < 400) N3dsTrace("present %lu", (unsigned long)frame);
     if (logFile && frame % 60 == 0) {
-        fprintf(logFile, "picture %lu: avg %.1f ms, max %.1f ms\n", (unsigned long)frame, sum / 60 * 1000, worst * 1000);
-        fflush(logFile);
+        char line[96];
+        int n = snprintf(line, sizeof(line), "picture %lu: avg %.1f ms, max %.1f ms\n", (unsigned long)frame, sum / 60 * 1000,
+                         worst * 1000);
+        LogLine(1, line, (size_t)n);
         sum = worst = 0;
     }
     for (int i = 0; i < eventsLen; i++) {
@@ -228,7 +307,7 @@ void N3dsAfterPresent(void)
         } else if (events[i].kind == 2) {
             FILE *d = fopen(TEST_DIR "done", "w");
             if (d) fclose(d);
-            if (logFile) fclose(logFile);
+            LogFlush();
             exit(0);
         }
     }

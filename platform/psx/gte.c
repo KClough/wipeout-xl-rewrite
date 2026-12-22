@@ -269,6 +269,45 @@ typedef struct Binding {
 static Binding bindings[BINDING_SLOTS];
 static uint64_t bindingRevision;
 
+#ifdef __3DS__
+/* 3DS: the game's packet buffers (GteBindRegion: the two primitive buffers) bind each word in a table of their own,
+   indexed by its offset: no hashing, and 176 KB read in step with the packets instead of 3 MB of hash table read
+   at random (cache misses on the console: most of the cost of finding a packet's projections) */
+typedef struct RegionBinding {
+    uint32_t frame; /* preciseFrame when bound (0: never) */
+    uint32_t handle;
+} RegionBinding;
+#define BIND_REGIONS 4
+static struct {
+    const char *start, *end;
+    RegionBinding *words;
+} bindRegions[BIND_REGIONS];
+static int bindRegionCount;
+
+void GteBindRegion(const void *start, size_t bytes)
+{
+    RegionBinding *words = bindRegionCount < BIND_REGIONS ? calloc(bytes / 4, sizeof(RegionBinding)) : NULL;
+
+    if (!words) {
+        return;
+    }
+    bindRegions[bindRegionCount].start = (const char *)start;
+    bindRegions[bindRegionCount].end = (const char *)start + bytes / 4 * 4;
+    bindRegions[bindRegionCount].words = words;
+    bindRegionCount++;
+}
+
+static inline RegionBinding *RegionWord(const void *address)
+{
+    for (int r = 0; r < bindRegionCount; r++) {
+        if ((const char *)address >= bindRegions[r].start && (const char *)address < bindRegions[r].end) {
+            return &bindRegions[r].words[((const char *)address - bindRegions[r].start) >> 2];
+        }
+    }
+    return NULL;
+}
+#endif
+
 /* Interpolated pictures resolve the same packet corners repeatedly. Keep record
    indices, so changes to projection values are still read from the live records. */
 #define RESOLVE_CACHE_SLOTS 4096
@@ -955,6 +994,20 @@ static uint32_t BindingSlot(const void *address)
 void GteBindPrecise(const void *address, uint32_t handle)
 {
     if (!gtePrecision) { return; } /* 3DS: no precise vertices (the console's integer positions) */
+#ifdef __3DS__
+    {
+        RegionBinding *e = RegionWord(address);
+        if (e) {
+            if (!handle && e->frame != preciseFrame) {
+                return; /* nothing to undo */
+            }
+            if (e->frame != preciseFrame || e->handle != handle) bindingRevision++;
+            e->frame = preciseFrame;
+            e->handle = handle;
+            return;
+        }
+    }
+#endif
     uint32_t slot = BindingSlot(address), probe;
 
     for (probe = 0; probe < 64; probe++) {
@@ -982,6 +1035,12 @@ void GteBindFlat(const void *address)
 /* Whether a packet vertex was bound flat this frame. */
 static int BoundFlat(const void *address)
 {
+#ifdef __3DS__
+    {
+        RegionBinding *e = RegionWord(address);
+        if (e) return e->frame == preciseFrame && e->handle == FLAT_HANDLE;
+    }
+#endif
     uint32_t slot = BindingSlot(address), probe;
 
     for (probe = 0; probe < 64; probe++) {
@@ -1000,6 +1059,16 @@ static int BoundFlat(const void *address)
    screen position. */
 static int32_t BoundRecord(const void *address, uint32_t xy)
 {
+#ifdef __3DS__
+    {
+        RegionBinding *e = RegionWord(address);
+        if (e) {
+            if (e->frame != preciseFrame) return -1;
+            int32_t record = e->handle == FLAT_HANDLE ? -1 : HandleRecord(e->handle);
+            return record >= 0 && records[record].key == xy ? record : -1;
+        }
+    }
+#endif
     uint32_t slot = BindingSlot(address), probe;
 
     for (probe = 0; probe < 64; probe++) {
@@ -1207,8 +1276,19 @@ static int BoundPrimitive(const uint32_t *xy, const void *const *addresses, int 
                           int32_t chosen[GTE_RESOLVE_MAX])
 {
     for (int i = 0; i < count; i++) {
-        uint32_t slot = BindingSlot(addresses[i]);
         uint32_t handle = 0;
+#ifdef __3DS__
+        RegionBinding *e = RegionWord(addresses[i]);
+        if (e) {
+            handle = e->frame == preciseFrame ? e->handle : 0;
+            if (handle == FLAT_HANDLE) return -1;
+            int32_t record = HandleRecord(handle);
+            chosen[i] = record;
+            if (record < 0 || records[record].key != xy[i]) return 0;
+            continue;
+        }
+#endif
+        uint32_t slot = BindingSlot(addresses[i]);
         for (int probe = 0; probe < 64; probe++) {
             const Binding *b = &bindings[(slot + probe) & (BINDING_SLOTS - 1)];
             if (b->frame != preciseFrame) break;
@@ -1236,6 +1316,9 @@ static int32_t LowerMedian(const int32_t *v, int count)
     return low < high ? low : high;
 }
 
+#ifdef __3DS__
+unsigned n3dsResolveCalls[5]; /* the profile: cache hits, misses; of the misses: bound, flat, resolved by screen position */
+#endif
 unsigned GteResolvePrecise(const uint32_t *xy, const void *const *addresses, int count, GtePrecise *out)
 {
     if (!gtePrecision) { resolvedBound = 0; return 0; } /* 3DS: no precise vertices (the console's integer positions) */
@@ -1247,6 +1330,13 @@ unsigned GteResolvePrecise(const uint32_t *xy, const void *const *addresses, int
         resolvedBound = 0;
         return 0;
     }
+#ifdef __3DS__
+    /* 3DS: no pictures between frames, so no packet is resolved twice (the cache hit 0.5%): a scratch entry */
+    static struct ResolveCache scratch;
+    entry = &scratch;
+    hit = 0;
+    (void)hash;
+#else
     hash = (uintptr_t)(addresses ? addresses[0] : NULL) ^ xy[0];
     for (int i = 1; i < count; i++) hash = hash * 33u + xy[i] + (uintptr_t)(addresses ? addresses[i] : NULL);
     hash ^= hash >> 17;
@@ -1256,6 +1346,10 @@ unsigned GteResolvePrecise(const uint32_t *xy, const void *const *addresses, int
     for (int i = 0; hit && i < count; i++) {
         hit = entry->xy[i] == xy[i] && entry->addresses[i] == (addresses ? addresses[i] : NULL);
     }
+#endif
+#ifdef __3DS__
+    n3dsResolveCalls[hit ? 0 : 1]++;
+#endif
     if (!hit) {
         for (int i = 0; i < count; i++) {
             entry->xy[i] = xy[i];
@@ -1263,6 +1357,9 @@ unsigned GteResolvePrecise(const uint32_t *xy, const void *const *addresses, int
             entry->chosen[i] = -1;
         }
         int exact = addresses ? BoundPrimitive(xy, addresses, count, entry->chosen) : 0;
+#ifdef __3DS__
+        n3dsResolveCalls[exact > 0 ? 2 : exact < 0 ? 3 : 4]++;
+#endif
         if (!exact) {
             entry->mask = ResolvePrecise(xy, addresses, count, entry->chosen);
         } else {

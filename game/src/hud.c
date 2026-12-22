@@ -1011,6 +1011,29 @@ extern int hudFrame;
 #endif
 
 #ifdef __3DS__
+/* Port: the race's alerts (autopilot, wrong way, perfect lap, overtaking, extended time) stay on the top screen,
+   centred on the race (they were missed on the bottom screen): their quads, from here to PortAlertEnd */
+static POLY_FT4 *alertStart;
+
+void PortAlertBegin(void)
+{
+    alertStart = &quadPool[quadIndex];
+}
+
+void PortAlertEnd(void)
+{
+    extern void PsxHudKeepTopCentre(const void *start, const void *end);
+    if (alertStart) PsxHudKeepTopCentre(alertStart, &quadPool[quadIndex]);
+    alertStart = NULL;
+}
+#define ALERT_BEGIN PortAlertBegin()
+#define ALERT_END PortAlertEnd()
+#else
+#define ALERT_BEGIN
+#define ALERT_END
+#endif
+
+#ifdef __3DS__
 /* Port: the 3DS's bottom screen (the race HUD's, n3ds/gpu_3ds.c) has a music panel: the track playing and buttons to
    tap for the one before or after, drawn like the pause menu's audio box (grey boxes taken from what is behind them,
    the HUD's fonts, yellow for the button tapped). */
@@ -1134,6 +1157,12 @@ static void MusicPanel(ConfigData *game, int choice)
     int track = MusicPlaying(game);
 
     if (choice != -1) return; /* (paused: the pause menu's audio box has the music) */
+    {
+        extern void PsxHudBottom(const void *start, const void *end);
+        PsxHudBottom(musicBox, musicBox + 3);
+        PsxHudBottom(musicMode, musicMode + 3);
+        PsxHudBottom(musicArrow, musicArrow + 2);
+    }
     if (N3dsTouchTap(&x, &y) && y >= MUSIC_Y - 10 && (x < 4 + MUSIC_BUTTON_W + 30 || x >= MUSIC_W - 4 - MUSIC_BUTTON_W - 30)) {
         int i = x >= MUSIC_W / 2;
         ChangeMusic(game, i ? 1 : -1);
@@ -1160,6 +1189,9 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
     /* Port: where the position, lap and check readouts and the rear-lock warning go (the console's places; the 3DS's
        bottom screen puts position and lap at the upper left, the check time below them, the weapon on the right) */
     int posDX = 0, posDY = 0, checkX = 20, checkDY = 0, rearX = 168, rearY = 68;
+#ifdef __3DS__
+    POLY_FT4 *bottomStart = &quadPool[quadIndex]; /* Port: the HUD's text from here (done:) goes to the bottom screen */
+#endif
 #ifdef __3DS__
     if (N3dsHudBottom()) {
         posDX = 44 - 260, posDY = -8;
@@ -1248,9 +1280,11 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
         }
         autopilot = shipIndex[ownShip].autopilotCount;
         if (autopilot) {
+            ALERT_BEGIN;
             AddText(msgAutopilot, 120, PAL_TEXT_Y(108), 8, 0);
             if (autopilot < PAL_TIME(30)) AddText(msgDisengaging, 110, 120, 8, 0);
             else AddNumber((short)(autopilot / PAL_TIME(30)), 160, PAL_TEXT_Y(128), 12, 1);
+            ALERT_END;
             speed = shipIndex[ownShip].moveDist * 34;
         } else speed = shipIndex[ownShip].speed;
         if (gameType != GAME_SINGLE_PLAYER && linkRaceEnd != 2) {
@@ -1269,7 +1303,9 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
             /* Port: the call passed a fourth argument (the size, 8) that PrintCX never reads; dropped. */
             PrintCX(msgRearLock, rearX, rearY);
         if (perfectLapCount) {
+            ALERT_BEGIN;
             CentreText(msgPerfectLap, 120, PAL_TEXT_Y(160), 8, 1);
+            ALERT_END;
             perfectLapCount--;
         }
 #ifdef __3DS__
@@ -1305,7 +1341,11 @@ void UpdateRaceHud(ShipData *shipIndex, Speedo *speedo, int choice, ConfigData *
         }
         /* Port: junction.ptr == (TrackSection *)-1 tested the 32-bit slot; compare the slot as the index (-1 = no junction). */
         if (choice == -1 && autopilot == 0 && shipDamage[ownShip] < 100 && !(shipIndex[ownShip].attr & DIRECTION) && shipIndex[ownShip].nearTrkSect->junction.index == -1 && shipIndex[ownShip].nearTrkSect->nextSection.ptr->junction.index == -1)
+        {
+            ALERT_BEGIN;
             CentreText(msgWrongWay, 50, PAL_TEXT_Y(110), 8, 0);
+            ALERT_END;
+        }
 #ifdef __3DS__
         {
             extern void PsxHudKeepTop(const void *start, const void *end);
@@ -1360,6 +1400,12 @@ finishShips:
 #endif
     }
 done:
+#ifdef __3DS__
+    {
+        extern void PsxHudBottom(const void *start, const void *end);
+        PsxHudBottom(bottomStart, &quadPool[quadIndex]);
+    }
+#endif
     hudFrame++;
 }
 
@@ -1745,7 +1791,9 @@ checkpointPass:
             }
             if ((shipIndex[ownShip].attr & RACING) && (shipIndex[ownShip].lap > 0) && (bonusFrames > 0)) {
                 if ((bonusFlashFrame % 30) < 21) {
+                    ALERT_BEGIN;
                     CentreText(msgExtendedTime, 230, PAL_TEXT_Y(75), 8, 0);
+                    ALERT_END;
                 }
                 bonusFrames -= 1;
             }

@@ -1068,6 +1068,7 @@ static volatile int32_t audioBase;    /* the file sector the ring was started at
 static volatile int32_t audioFilled;  /* sectors read from audioBase on */
 static volatile int32_t audioWant;    /* the sector last taken */
 static volatile uint32_t audioGeneration;
+unsigned n3dsAudioMisses, n3dsAudioRestarts;   /* (the profile trace) */
 static LightEvent audioWork;
 static LightLock audioState;          /* a restart (audio thread) against a chunk's commit (reader) */
 static Thread audioReader;
@@ -1132,7 +1133,7 @@ const uint8_t *DiscAudioSector(const Disc *disc, int32_t lba)
                 LightEvent_Init(&audioWork, RESET_ONESHOT);
                 LightLock_Init(&audioState);
                 /* (mostly waiting on the card: on the game's core, ahead of it, it takes little) */
-                audioReader = threadCreate(AudioReaderMain, NULL, 16 * 1024, 0x2F, 0, true);
+                audioReader = threadCreate(AudioReaderMain, NULL, 16 * 1024, 0x20, 0, true);
                 if (!audioReader) {
                     return DiscRawSector(disc, lba);
                 }
@@ -1147,6 +1148,7 @@ const uint8_t *DiscAudioSector(const Disc *disc, int32_t lba)
             }
             if (f != audioFile || sector < audioBase || sector >= audioBase + audioFilled + AUDIO_CHUNK) {
                 /* a new place (a track begins, a seek): the ring starts again there */
+                n3dsAudioRestarts++;
                 LightLock_Lock(&audioState);
                 audioGeneration++;
                 audioFilled = 0;
@@ -1157,7 +1159,11 @@ const uint8_t *DiscAudioSector(const Disc *disc, int32_t lba)
                 LightLock_Unlock(&audioState);
             }
             LightEvent_Signal(&audioWork);
-            return silence;   /* (not read yet: a moment of silence, not a wait on the card) */
+            /* not read ahead yet (a track's start, a seek, the reader behind): read it now, as before (on the console
+               a silent sector here paused the music every few seconds) */
+            n3dsAudioMisses++;
+            (void)silence;
+            return DiscRawSector(disc, lba);
         }
     }
     return DiscRawSector(disc, lba);

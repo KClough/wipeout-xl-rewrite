@@ -175,6 +175,7 @@ double n3dsTimeDisc;   /* the test harness's scripted buttons (test_3ds.c) */
 #define PROF_SLOTS 8
 static double profTime[PROF_SLOTS];
 double n3dsTimePace;   /* seconds Pace slept (libetc.c): ahead of the fields */
+static double n3dsTimeGpuShown; /* (the second's recording time, for the drawing line) */
 static int profSlot = -1;
 static u64 profLast;
 void N3dsProf(int slot)
@@ -237,10 +238,57 @@ int PortPumpEvents(void)
         memset(n3dsChosen, 0, sizeof(n3dsChosen));
         N3dsTrace("pump %u: 60 fields in %.0f ms, %u new pictures; ot %.0f ms (raster %.0f), present %.0f ms, disc %.0f ms, render %.0f ms",
                   calls, (now - last) * 1000, n3dsCopies, n3dsTimeOt * 1000, n3dsTimeGpu * 1000, n3dsTimePresent * 1000, n3dsTimeDisc * 1000, n3dsTimeRender * 1000);
+        n3dsTimeGpuShown = n3dsTimeGpu;
         n3dsTimeGpu = n3dsTimePresent = n3dsTimeDisc = n3dsTimeOt = n3dsTimeRender = 0;
         if (profSlot >= 0) {
             extern double n3dsTimeWaitRender, n3dsTimePace;
-            N3dsTrace("waits ms: render thread %.0f, pace %.0f", n3dsTimeWaitRender * 1000, n3dsTimePace * 1000);
+            extern unsigned n3dsAudioMisses, n3dsAudioRestarts;
+            N3dsTrace("waits ms: render thread %.0f, pace %.0f; music sectors read late %u, read-ahead restarts %u",
+                      n3dsTimeWaitRender * 1000, n3dsTimePace * 1000, n3dsAudioMisses, n3dsAudioRestarts);
+            n3dsAudioMisses = n3dsAudioRestarts = 0;
+            {
+                extern u64 n3dsRenderTicks[4];
+                extern unsigned n3dsDraws, n3dsTexBinds;
+                double k = 1000.0 / SYSCLOCK_ARM11;
+                N3dsTrace("render thread ms: waiting for the GPU %.0f, setup %.0f, draws %.0f, frame end %.0f; %u draws, %u texture binds",
+                          n3dsRenderTicks[0] * k, n3dsRenderTicks[1] * k, n3dsRenderTicks[2] * k, n3dsRenderTicks[3] * k,
+                          n3dsDraws, n3dsTexBinds);
+                memset(n3dsRenderTicks, 0, sizeof(n3dsRenderTicks));
+                n3dsDraws = n3dsTexBinds = 0;
+            }
+            extern uint64_t n3dsWalkTicks, n3dsSubmitTicks;
+            extern unsigned n3dsPackets;
+            N3dsTrace("drawing ms: walk %.0f, packets %.0f (of which recording %.0f, so decode %.0f); %u packets",
+                      (double)n3dsWalkTicks * 1000 / SYSCLOCK_ARM11, (double)n3dsSubmitTicks * 1000 / SYSCLOCK_ARM11,
+                      n3dsTimeGpuShown * 1000,
+                      ((double)n3dsSubmitTicks / SYSCLOCK_ARM11 - n3dsTimeGpuShown) * 1000, n3dsPackets);
+            {
+                extern unsigned long long n3dsSwapTicks[8];
+                extern unsigned n3dsLockWaits;
+                double k = 1000.0 / SYSCLOCK_ARM11;
+                N3dsTrace("swap ms: io field %.0f, vblank callback %.0f, show %.0f, pump %.0f, sfx %.0f, upcoming tables %.0f, "
+                          "draw sync %.0f, main waiting for the sound lock %.0f (%u waits)",
+                          n3dsSwapTicks[0] * k, n3dsSwapTicks[1] * k, n3dsSwapTicks[2] * k, n3dsSwapTicks[3] * k,
+                          n3dsSwapTicks[4] * k, n3dsSwapTicks[5] * k, n3dsSwapTicks[6] * k, n3dsSwapTicks[7] * k,
+                          n3dsLockWaits);
+                memset(n3dsSwapTicks, 0, sizeof(n3dsSwapTicks));
+                n3dsLockWaits = 0;
+            }
+            extern unsigned n3dsResolveCalls[5];
+            N3dsTrace("resolve: cache hits %u, misses %u (bound %u, flat %u, by screen position %u)", n3dsResolveCalls[0],
+                      n3dsResolveCalls[1], n3dsResolveCalls[2], n3dsResolveCalls[3], n3dsResolveCalls[4]);
+            memset(n3dsResolveCalls, 0, sizeof(n3dsResolveCalls));
+            extern uint64_t n3dsDecodeTicks[6];
+            {
+                double k = 16.0 * 1000 / SYSCLOCK_ARM11;
+                N3dsTrace("decode ms: shadows/backdrop %.0f, packet %.0f (vertices %.0f, near cut %.0f, recording %.0f, "
+                          "rest %.0f)", n3dsDecodeTicks[0] * k, n3dsDecodeTicks[4] * k, n3dsDecodeTicks[1] * k,
+                          n3dsDecodeTicks[2] * k, n3dsDecodeTicks[3] * k,
+                          ((double)n3dsDecodeTicks[4] - n3dsDecodeTicks[1] - n3dsDecodeTicks[2] - n3dsDecodeTicks[3]) * k);
+                memset(n3dsDecodeTicks, 0, sizeof(n3dsDecodeTicks));
+            }
+            n3dsWalkTicks = n3dsSubmitTicks = 0;
+            n3dsPackets = 0;
             n3dsTimeWaitRender = n3dsTimePace = 0;
             N3dsTrace("race ms: misc %.0f, update %.0f, hud %.0f, track %.0f, ships %.0f, scenery %.0f, effects %.0f, swap %.0f",
                       profTime[0] * 1000, profTime[1] * 1000, profTime[2] * 1000, profTime[3] * 1000, profTime[4] * 1000,
@@ -252,6 +300,23 @@ int PortPumpEvents(void)
     }
     N3dsPollInput();
     return 1;
+}
+
+/* the profile: parts of a game frame's swap (libetc.c, display.c, psx_io.c), ticks */
+unsigned long long n3dsSwapTicks[8];
+unsigned n3dsLockWaits;   /* (the times the main thread found the sound lock taken) */
+unsigned long long N3dsTick(void)
+{
+    return svcGetSystemTick();
+}
+u32 n3dsMainThread;
+
+/* bits that differ from one run to the next (the clock), for what the console left to chance (raceinit.c) */
+unsigned int N3dsEntropy(void)
+{
+    u64 tick = svcGetSystemTick();
+    u64 ms = osGetTime();
+    return (unsigned int)(tick ^ (tick >> 32) ^ ms ^ (ms >> 20));
 }
 
 int PortGamepadSteering(void)

@@ -182,10 +182,21 @@ void Swap(void)
         PcDrawEndFrame(); /* Port: the PC version's 2D of the frame, in its order (pc/pcdraw.c) */
     }
     /* Port: frame interpolation: what is drawn below once the fields have passed */
+#ifdef __3DS__
+    extern unsigned long long n3dsSwapTicks[8], N3dsTick(void); /* Port: the 3DS profile (host_3ds.c) */
+    unsigned long long tu = N3dsTick();
+#endif
     PsxUpcomingTables(OT[CurrentScreen] + 0x1FFF, activateOT2 ? OT2[CurrentScreen] + 0x63F : NULL, OT[CurrentScreen],
                       doubleBuffer[(CurrentScreen + 1) & 1].draw);
+#ifdef __3DS__
+    unsigned long long td = N3dsTick();
+    n3dsSwapTicks[5] += td - tu;
+#endif
     drawTime = GsGetVcount();
     DrawSync(zero);
+#ifdef __3DS__
+    n3dsSwapTicks[6] += N3dsTick() - td;
+#endif
     drawTime = GsGetVcount() - drawTime;
     GsGetVcount();
     if ((gameType == 0) || (gameType == 2)) {
@@ -220,7 +231,13 @@ void Swap(void)
         DrawOTag(OT2[(CurrentScreen + 1) & 1] + 0x63F);
     }
     nextPrim.ptr = primBuffers[CurrentScreen];
+#ifdef __3DS__
+    unsigned long long tx = N3dsTick();
     SfxDoSfx();
+    n3dsSwapTicks[4] += N3dsTick() - tx;
+#else
+    SfxDoSfx();
+#endif
     PortTraceBoundary(TRACE_SWAP); /* Port: end of a game-loop iteration, for the lockstep tests */
 }
 

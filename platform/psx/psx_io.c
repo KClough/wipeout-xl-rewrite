@@ -13,7 +13,41 @@ static void sleep_ms(int ms) { Sleep((DWORD)ms); }
 #include <pthread.h>
 #include <time.h>
 static pthread_mutex_t ioLock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __3DS__
+#include <3ds.h>
+static int lockWaiters;   /* threads blocked in PsxLock */
+/* the profile: how long the main thread waits for the lock (the sound thread holds it while it mixes) */
+void PsxLock(void)
+{
+    extern unsigned long long n3dsSwapTicks[8];
+    extern u32 n3dsMainThread;
+    if (pthread_mutex_trylock(&ioLock) == 0) {
+        return;
+    }
+    extern unsigned n3dsLockWaits;
+    u32 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    u64 t0 = svcGetSystemTick();
+    __atomic_fetch_add(&lockWaiters, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&ioLock);
+    __atomic_fetch_sub(&lockWaiters, 1, __ATOMIC_SEQ_CST);
+    if (tid == n3dsMainThread) {
+        n3dsSwapTicks[7] += svcGetSystemTick() - t0;
+        n3dsLockWaits++;
+    }
+}
+/* The sound thread mixes in short pieces, but it took the lock back the moment it let it go, before a waiting
+   thread could wake: the game waited for whole blocks of mixing. Between its pieces it now steps aside while
+   anyone is waiting (at most 2 ms, so the sound never starves). */
+static void PsxLockYield(void)
+{
+    for (int i = 0; i < 100 && __atomic_load_n(&lockWaiters, __ATOMIC_SEQ_CST); i++) {
+        svcSleepThread(20000);
+    }
+}
+#else
 void PsxLock(void) { pthread_mutex_lock(&ioLock); }
+#endif
 void PsxUnlock(void) { pthread_mutex_unlock(&ioLock); }
 static void sleep_ms(int ms)
 {
@@ -104,6 +138,9 @@ void PsxAudioRender(int16_t *out, uint32_t frames)
     PsxLock();
     PsxAudioRenderLocked(out, frames);
     PsxUnlock();
+#ifdef __3DS__
+    PsxLockYield();
+#endif
 }
 
 uint64_t PsxIoNow(void)

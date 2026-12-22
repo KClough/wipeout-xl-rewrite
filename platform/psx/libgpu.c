@@ -29,6 +29,17 @@
 uint16_t psxVram[VRAM_HEIGHT][VRAM_STRIDE] __attribute__((aligned(32)));
 uint16_t psxVramHigh[VRAM_HEIGHT][VRAM_WIDTH];
 
+#ifdef __3DS__
+/* the profile (host_3ds.c): for one packet in 16 (n3dsProfPacket), the ticks of its decode's parts */
+int n3dsProfPacket;
+uint64_t n3dsDecodeTicks[6]; /* before Packet (shadows, backdrop); Vertices; NearCut; GpuTriangles; Packet whole */
+#define PT_BEGIN(t) uint64_t t = n3dsProfPacket ? svcGetSystemTick() : 0
+#define PT_END(t, bucket) do { if (n3dsProfPacket) n3dsDecodeTicks[bucket] += svcGetSystemTick() - (t); } while (0)
+#else
+#define PT_BEGIN(t)
+#define PT_END(t, bucket)
+#endif
+
 /* ---- link numbers ---- */
 
 #define LINK_END 0xFFFFFFu
@@ -458,22 +469,27 @@ static void Submit(const uint32_t *w, int words)
     int backdrop = PortScreenMargin() && Backdrop(w);
     uint32_t code = words > 0 ? w[0] >> 24 : 0;
 
+    PT_BEGIN(pre);
     if (!interpolating) {
         PortTraceGp0(w, words);
     }
     if (HoldShadow(w, words)) {
+        PT_END(pre, 0);
         return;
     }
     if (heldCount && (hudPackets || (code >= 0xE3 && code <= 0xE5) || !AheadOfShadows(w, words))) {
         ReleaseShadows();
     }
+    PT_END(pre, 0);
     if (backdrop) {
         GpuBackdrop(1);
     }
     hudColourOverlay = !PortTracing() &&
         (w == hudColourBars[0].fill[0] || w == hudColourBars[0].fill[1] ||
          w == hudColourBars[1].fill[0] || w == hudColourBars[1].fill[1]);
+    PT_BEGIN(whole);
     Packet(w, words);
+    PT_END(whole, 4);
     hudColourOverlay = 0;
     if (backdrop) {
         GpuBackdrop(0);
@@ -1335,6 +1351,21 @@ static int NearCut(const GpuDrawState *draw, const GpuVertex *v, int count)
     if (count < 3 || resolvedMask != (1u << count) - 1) {
         return 0;
     }
+    if (!interpolating) {
+        /* the frame's own views (GteViewAt gives them unchanged): most polygons have no corner near the camera,
+           decided here without the copies and divisions below */
+        float nearF = (float)near;
+        int any = 0;
+        for (i = 0; i < count; i++) {
+            if (resolved[i].view[0] == 0.0f && resolved[i].view[1] == 0.0f && resolved[i].view[2] == 0.0f) {
+                return 0;   /* (as GteViewAt: no view) */
+            }
+            any |= resolved[i].view[2] < nearF;
+        }
+        if (!any) {
+            return 0;
+        }
+    }
     for (i = 0; i < count; i++) {
         if (!GteViewAt(&resolved[i], along, in[i].view)) {
             return 0;
@@ -1470,7 +1501,9 @@ static void Polygon(const uint32_t *w, uint32_t code)
             /* untextured colours are used as they are */
         }
     }
+    PT_BEGIN(tv);
     flags = Vertices(v, xys, count) == (1u << count) - 1 && v[0].w > 0.0f ? FRAMECAP_PRECISE : 0;
+    PT_END(tv, 1);
     if (textured) {
         /* A textured polygon's page also becomes the GPU's current page. */
         SetTexpage(page);
@@ -1491,10 +1524,13 @@ static void Polygon(const uint32_t *w, uint32_t code)
             v[i].b = v[0].b;
         }
     }
+    PT_BEGIN(tn);
     if (NearCut(&draw, v, count)) {
+        PT_END(tn, 2);
         Record(FRAMECAP_POLYGON, code, count, ix, iy, v, &draw, flags, w, page, clut);
         return;
     }
+    PT_END(tn, 2);
     {
         int32_t tx[3] = {ix[0], ix[1], ix[2]}, ty[3] = {iy[0], iy[1], iy[2]};
         skip0 = Skipped(v, tx, ty);
@@ -1505,12 +1541,14 @@ static void Polygon(const uint32_t *w, uint32_t code)
     }
     Record(FRAMECAP_POLYGON, code, count, ix, iy, v, &draw,
            flags | (skip0 ? FRAMECAP_SKIP0 : 0) | (quad && skip1 ? FRAMECAP_SKIP1 : 0), w, page, clut);
+    PT_BEGIN(tg);
     if (!skip0) {
         GpuTriangles(&draw, v, 3);
     }
     if (quad && !skip1) {
         GpuTriangles(&draw, v + 1, 3);
     }
+    PT_END(tg, 3);
 }
 
 static void Line(const uint32_t *w, uint32_t code, int words)
@@ -1701,6 +1739,10 @@ static u_long *PacketFrom(u_long *node)
 
 static u_long *hudEntry, *hudTable;
 static int SceneSprite(const u_long *node);
+#ifdef __3DS__
+uint64_t n3dsWalkTicks, n3dsSubmitTicks; /* the profile (host_3ds.c): walking the tables alone; packets decoded and recorded */
+unsigned n3dsPackets;
+#endif
 #define DRAW_WALK_LIMIT 200000 /* 3DS: packets one table draws at most (EndTableCycle is off there) */
 
 /* PacketFrom, noting whether the HUD's part of the table (from hudEntry on) was reached. */
@@ -1729,16 +1771,17 @@ static int HudUpscaled(const u_long *node);
 static int raceTables[2]; /* PsxRaceTables: the frame being built's, the tables drawn's */
 static int RaceTablesDrawn(void);
 static int HudKeptTop(const u_long *node);
+static int HudOnBottom(const u_long *node);
 #endif
 
 static void SubmitNode(u_long *node, int inHud)
 {
     hudPackets = inHud && !SceneSprite(node);
 #ifdef __3DS__
-    psxHudLayer = hudPackets && RaceTablesDrawn() && !HudKeptTop(node);
+    psxHudLayer = hudPackets && RaceTablesDrawn() && HudOnBottom(node) && !HudKeptTop(node);
     psxHudPacket = hudPackets;
     psxHudUpscaled = psxHudLayer && HudUpscaled(node);
-    psxHudKeptTop = hudPackets && RaceTablesDrawn() && HudKeptTop(node);
+    psxHudKeptTop = hudPackets && RaceTablesDrawn() ? HudKeptTop(node) : 0;
 #endif
     Submit((const uint32_t *)(node + 1), (int)(*node >> 24));
     hudPackets = 0;
@@ -1998,18 +2041,31 @@ int PsxRaceFrame(void)
 
 /* HUD packets that stay on the top screen (the speedometer and its number): the frame being built's ranges, and
    those of the tables drawn */
-#define TOP_RANGES 8
+#define TOP_RANGES 16
 static struct {
     const char *start, *end;
+    int centred; /* (an alert in the middle of the picture: not moved to widescreen's corner) */
 } topRanges[2][TOP_RANGES];
 static int topCount[2];
 
-void PsxHudKeepTop(const void *start, const void *end)
+static void KeepTop(const void *start, const void *end, int centred)
 {
     if (topCount[0] < TOP_RANGES && end > start) {
         topRanges[0][topCount[0]].start = (const char *)start;
+        topRanges[0][topCount[0]].centred = centred;
         topRanges[0][topCount[0]++].end = (const char *)end;
     }
+}
+
+void PsxHudKeepTop(const void *start, const void *end)
+{
+    KeepTop(start, end, 0);
+}
+
+/* the race's alerts (autopilot, wrong way, perfect lap, overtaking): on the top screen, where they are seen */
+void PsxHudKeepTopCentre(const void *start, const void *end)
+{
+    KeepTop(start, end, 1);
 }
 
 static struct {
@@ -2035,11 +2091,38 @@ static int HudUpscaled(const u_long *node)
     return 0;
 }
 
+/* What goes to the bottom screen: only what the race HUD's code drew (PsxHudBottom: its text, the weapon, the music
+   panel), not all of the HUD's entry of the table (the game puts its smoke, trails, flashes, pause menu and results
+   there too: they stay on the race's screen) */
+static struct {
+    const char *start, *end;
+} bottomRanges[2][TOP_RANGES];
+static int bottomCount[2];
+
+void PsxHudBottom(const void *start, const void *end)
+{
+    if (bottomCount[0] < TOP_RANGES && end > start) {
+        bottomRanges[0][bottomCount[0]].start = (const char *)start;
+        bottomRanges[0][bottomCount[0]++].end = (const char *)end;
+    }
+}
+
+static int HudOnBottom(const u_long *node)
+{
+    for (int i = 0; i < bottomCount[1]; i++) {
+        if ((const char *)node >= bottomRanges[1][i].start && (const char *)node < bottomRanges[1][i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 0: not kept on top; 1: kept, at the corner (the speedometer); 2: kept, centred (an alert) */
 static int HudKeptTop(const u_long *node)
 {
     for (int i = 0; i < topCount[1]; i++) {
         if ((const char *)node >= topRanges[1][i].start && (const char *)node < topRanges[1][i].end) {
-            return 1;
+            return topRanges[1][i].centred ? 2 : 1;
         }
     }
     return 0;
@@ -2232,6 +2315,9 @@ void PsxUpcomingTables(u_long *table, u_long *second, u_long *hudFirst, DRAWENV 
     memcpy(topRanges[1], topRanges[0], sizeof(topRanges[0]));
     topCount[1] = topCount[0];
     topCount[0] = 0;
+    memcpy(bottomRanges[1], bottomRanges[0], sizeof(bottomRanges[0]));
+    bottomCount[1] = bottomCount[0];
+    bottomCount[0] = 0;
     memcpy(upRanges[1], upRanges[0], sizeof(upRanges[0]));
     upCount[1] = upCount[0];
     upCount[0] = 0;
@@ -2509,12 +2595,33 @@ void DrawOTag(u_long *p)
     }
 #ifdef __3DS__
     int walked = 0;
+    {
+        /* the profile: one table in 32 is walked once more, alone, timed (the walk's own cost) */
+        static unsigned tables;
+        if ((++tables & 31) == 0) {
+            int dryHud = p == hudTable;
+            uint64_t w0 = svcGetSystemTick();
+            for (node = PacketFromNoting(p, &dryHud); node; node = PacketFromNoting(NodeAfter(node), &dryHud)) {
+            }
+            n3dsWalkTicks += (svcGetSystemTick() - w0) * 32;
+        }
+    }
 #endif
     for (node = PacketFromNoting(p, &inHud); node; node = PacketFromNoting(NodeAfter(node), &inHud)) {
 #ifdef __3DS__
         if (++walked > DRAW_WALK_LIMIT) {
             fprintf(stderr, "libgpu: ordering table does not end (a cycle?): stopped\n");
             break;
+        }
+        n3dsPackets++;
+        if ((walked & 15) == 0) {
+            /* the profile: one packet in 16 timed, its decode and its recording (GpuTriangles) together */
+            uint64_t s0 = svcGetSystemTick();
+            n3dsProfPacket = 1;
+            SubmitNode(node, inHud);
+            n3dsProfPacket = 0;
+            n3dsSubmitTicks += (svcGetSystemTick() - s0) * 16;
+            continue;
         }
 #endif
         SubmitNode(node, inHud);

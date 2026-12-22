@@ -318,6 +318,15 @@ void InitShufflePlay(void)
     int  selectedTrack;
 
     randSeed = GsGetVcount() ^ 0x12345678;
+#ifdef __3DS__
+    {
+        /* Port: the console's scanline count when the playlist was shuffled varied with the disc's timing, so each
+           power-on started on another song; the 3DS's emulated count is the same every time (the same first song
+           every boot): its clock is mixed in */
+        extern unsigned int N3dsEntropy(void);
+        randSeed ^= N3dsEntropy();
+    }
+#endif
     trackCount = cdMusicCount - 1;
     clearIndex = 0;
     if (trackCount > 0) {

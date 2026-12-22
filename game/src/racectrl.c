@@ -465,7 +465,13 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
                 UpdateShipTrails(shipIndex,attractDelayFrames);locals.updateTrails=1;
                 if(shipTargetIndex[ownShip]==100) shipIndex[ownShip].attr&=~VIEW_IN;
                 if((shipTargetIndex[ownShip]&7)<4 && shipTargetIndex[ownShip]>=16 && !(shipIndex[ownShip].combatAttr&4)) {
+#ifdef __3DS__
+                    { extern void PortAlertBegin(void); PortAlertBegin(); } /* Port: an alert, on the top screen (hud.c) */
+#endif
                     CentreText(overtakeMessage,15,64,12,1);CentreText(msgOvertake,45,128,8,0);
+#ifdef __3DS__
+                    { extern void PortAlertEnd(void); PortAlertEnd(); }
+#endif
                     if(!(shipTargetIndex[ownShip]&7)) PlayNote(48,255,15,15,256);
                 }
                 /* the ships being destroyed: shipTargetIndex counts down their last frames */

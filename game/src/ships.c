@@ -64,6 +64,8 @@ extern u_short shipMaxHeadingClass0[], shipMaxHeadingClass1[], shipMaxHeadingCla
 extern u_short shipRemoteMaxClass0[], shipRemoteMaxClass1[], shipRemoteMaxClass2[], shipRemoteMaxClass3[];
 extern u_short shipRemoteMagClass0[], shipRemoteMagClass1[], shipRemoteMagClass2[], shipRemoteMagClass3[];
 
+#define SHIP_BEHIND_CAMERA 700 /* Port (3DS): below */
+
 void DrawShips(ShipData *shipIndex, Object **shipShapes, int camShip, TrackCamera camera, int flg)
 {
     int       i;
@@ -112,7 +114,13 @@ void DrawShips(ShipData *shipIndex, Object **shipShapes, int camShip, TrackCamer
                 }
             }
         }
+#ifdef __3DS__
+        /* Port: a ship beside the camera, its centre just behind it, still shows its nose (widescreen's sides, the
+           stereo picture): drawn until it is a ship's length behind (the renderer cuts what is behind the camera) */
+        if (((mag < 1200) && (viewPosition.vz > -SHIP_BEHIND_CAMERA)) || (i == camShip)) {
+#else
         if (((mag < 1200) && (viewPosition.vz > 0)) || (i == camShip)) {
+#endif
             obj = shipShapes[shipIndex[i].highResTableIndex];
             SetSkeletonPosition(obj->skeleton, shipIndex[i].ppivot.vx, shipIndex[i].ppivot.vy, shipIndex[i].ppivot.vz);
             SetSkeletonDirectionHPR(obj->skeleton, shipIndex[i].hdg, shipIndex[i].pitch, shipIndex[i].roll);

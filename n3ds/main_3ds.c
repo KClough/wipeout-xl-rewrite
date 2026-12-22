@@ -25,12 +25,23 @@ int main(int argc, char **argv)
     (void)argv;
     osSetSpeedupEnable(true);
     {
+        extern u32 n3dsMainThread;
+        svcGetThreadId(&n3dsMainThread, CUR_THREAD_HANDLE); /* (the profile: the main thread's waits on the sound lock) */
+    }
+    {
         /* the PC renderer's precise vertices (float positions recorded per projection and found again per polygon
            corner): at the console's resolution the integer positions are what it drew, and the records cost much */
         extern int gtePrecision;
         FILE *on = fopen(XL_DIR "precise", "r");   /* (tests: compare) */
         gtePrecision = on != NULL;
         if (on) fclose(on);
+    }
+    {
+        /* the game's two primitive buffers: their packets' projections found by offset, not by hash (gte.c) */
+        extern void GteBindRegion(const void *start, size_t bytes);
+        extern char PrimitiveBuffer0[], PrimitiveBuffer1[];
+        GteBindRegion(PrimitiveBuffer0, 44032);
+        GteBindRegion(PrimitiveBuffer1, 44032);
     }
     gfxInitDefault();
     consoleInit(GFX_BOTTOM, NULL);

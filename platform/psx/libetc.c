@@ -154,10 +154,21 @@ static void Field(void)
     lines = (lines / LINES_PER_FIELD + 1) * LINES_PER_FIELD;
     fields++;
     hurry = PortLinkField();
+#ifdef __3DS__
+    extern unsigned long long n3dsSwapTicks[8], N3dsTick(void);
+    unsigned long long tf = N3dsTick();
+#endif
     PsxIoField(fields);
+#ifdef __3DS__
+    unsigned long long tc = N3dsTick();
+    n3dsSwapTicks[0] += tc - tf;
+#endif
     if (vblankCallback) {
         vblankCallback();
     }
+#ifdef __3DS__
+    n3dsSwapTicks[1] += N3dsTick() - tc;
+#endif
     /* Rendering can take longer than a field. Service overdue fields without presenting again,
        so GPU load reduces displayed frames rather than slowing the simulation clock. The slave
        is paced by its master, and deterministic captures must still include every field. */
@@ -170,7 +181,13 @@ static void Field(void)
         SDL_GetTicksNS() <= startTicks + (uint64_t)((fields - paceField + 0.5) * FIELD_SECONDS * 1e9)) {
         uint64_t began = SDL_GetTicksNS();
         int shown = PortShownFrames();
+#ifdef __3DS__
+        unsigned long long ts = N3dsTick();
         PsxShowDisplay();
+        n3dsSwapTicks[2] += N3dsTick() - ts;
+#else
+        PsxShowDisplay();
+#endif
         /* Mandatory field pictures keep the estimate fresh even when it is too
            high to admit an extra picture. Otherwise one stall can suppress
            interpolation forever, since only extra pictures used to update it. */
@@ -178,9 +195,15 @@ static void Field(void)
             pictureCost = (pictureCost * 7 + (SDL_GetTicksNS() - began)) / 8;
         }
     }
+#ifdef __3DS__
+    unsigned long long tp = N3dsTick();
+#endif
     if (!PortPumpEvents()) {
         exit(0);
     }
+#ifdef __3DS__
+    n3dsSwapTicks[3] += N3dsTick() - tp;
+#endif
     {
         /* tests: WIPEOUT_FRAMECAP_SAVE_AT=n saves the frame recorder's frames at picture n */
         static int saveAt = -1;
