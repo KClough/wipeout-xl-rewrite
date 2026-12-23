@@ -12,17 +12,27 @@ New 3DS XL, Valparaiso: median 29.8 per second, heavy moments down to about 24).
 - `/3ds/dspfirm.cdc` on the SD card (dumped with DSP1), for sound.
 - Your own disc image of the US version (SCUS-94351) as CUE/BIN.
 
+## Download
+
+`wipeoutxl.3dsx` is on the [Releases page](https://github.com/KClough/wipeout-xl-rewrite/releases). There is nothing to
+build: go on with [Running it](#running-it).
+
 ## Building
 
-With devkitPro's `3ds-dev` packages (devkitARM, libctru, citro3d, picasso and the 3DS tools), and a recent GCC. It is
-built here with GCC 16 on macOS; other setups are untested.
+With [Docker](https://www.docker.com) on Windows, Linux or macOS, in the root of this repository on the branch `n3ds`:
+
+```sh
+docker run --rm -v "${PWD}:/src" -w /src devkitpro/devkitarm:20260610 make -f Makefile.3ds -j8
+```
+
+This is the image the releases are built in, and it writes `wipeoutxl.3dsx`.
+
+Or with devkitPro's `3ds-dev` packages installed (devkitARM, libctru, citro3d, picasso and the 3DS tools):
 
 ```sh
 export DEVKITPRO=/opt/devkitpro DEVKITARM=/opt/devkitpro/devkitARM
 make -f Makefile.3ds -j8
 ```
-
-This writes `wipeoutxl.3dsx`.
 
 ## Running it
 
