@@ -3,19 +3,24 @@
 <p>
   <img src="https://img.shields.io/badge/tested%20on-RG%20DS%20Plus%20only-ffce5f?labelColor=1f3b47" alt="Tested only on the Anbernic RG DS Plus">
   <a href="https://github.com/Bananalinux/BananaLinux"><img src="https://img.shields.io/badge/BananaOS-tested%20on%200.8-ffce5f?labelColor=1f3b47" alt="Tested on BananaOS 0.8"></a>
-  <a href="#build-and-install"><img src="https://img.shields.io/badge/install-build%20from%20source-ffce5f?labelColor=1f3b47" alt="No download: build it from source"></a>
+  <a href="https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.1.0"><img src="https://img.shields.io/badge/download-rgds--v0.1.0-ffce5f?labelColor=1f3b47" alt="Download RG DS Plus v0.1.0"></a>
+  <a href="https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.1.0"><img src="https://img.shields.io/github/downloads/KClough/wipeout-xl-rewrite/rgds-v0.1.0/total?label=downloads&labelColor=1f3b47&color=ffce5f" alt="Downloads of the RG DS Plus release"></a>
   <img src="https://img.shields.io/badge/status-work%20in%20progress-ffce5f?labelColor=1f3b47" alt="Work in progress">
 </p>
 
 An OpenGL ES 3 build for the Anbernic RG DS Plus (RK3568, Mali-G52 under Panfrost) running BananaOS, as a Ports
-entry. Source only: bring your own disc. `./rgds/build.sh` builds `rgds/out/wipeoutxl` in an arm64 Docker container
+entry. Bring your own disc. `./rgds/build.sh` builds `rgds/out/wipeoutxl` in an arm64 Docker container
 (static SDL3 with KMSDRM, GLES and ALSA).
 
 ## What you need
 
 - An RG DS Plus with BananaOS. Other systems and handhelds are untested.
 - Your own disc image of WipEout XL, as CUE and BIN or CHD. It has been tested with the US version.
-- Docker, to build it. It has only been built on a Mac.
+- Docker, only to build it yourself. It has only been built on a Mac.
+
+## Download
+
+Get `wipeoutxl-rgds-v0.1.0.zip` from the [RG DS Plus release](https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.1.0) and unzip it into the top folder of the SD card that holds BananaOS (the one with the `roms` folder in it). Then put your disc image in `roms/ports/wipeoutxl/disc/`, and restart the handheld if the game is not in Ports. To build it yourself instead, see below.
 
 ## Build and install
 
