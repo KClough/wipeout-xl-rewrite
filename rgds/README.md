@@ -4,10 +4,26 @@ An OpenGL ES 3 build for the Anbernic RG DS Plus (RK3568, Mali-G52 under Panfros
 entry. Source only: bring your own disc. `./rgds/build.sh` builds `rgds/out/wipeoutxl` in an arm64 Docker container
 (static SDL3 with KMSDRM, GLES and ALSA).
 
-## Install
+## What you need
 
-Copy `rgds/out/wipeoutxl`, `Wipeout XL.sh` and `Wipeout XL 60fps.sh` to `/data/roms/ports/` (the binary into a
-`wipeoutxl/` folder next to the launchers) and put the disc's cue/bin or CHD in `wipeoutxl/disc/`.
+- An RG DS Plus with BananaOS. Other systems and handhelds are untested.
+- Your own disc image of WipEout XL, as CUE and BIN or CHD. It has been tested with the US version.
+- Docker, to build it. It has only been built on a Mac.
+
+## Build and install
+
+In the root of this repository, on the branch `rgds`:
+
+```sh
+rgds/build.sh
+```
+
+Put your disc image in `rgds/out/ports/wipeoutxl/disc/`, then copy what is in `rgds/out/ports/` to `roms/ports/` on the
+card: the two launchers, and the `wipeoutxl/` folder with the program, the controller mapping and the disc. If the game
+is not in Ports, restart the handheld. Settings are kept in `wipeoutxl/data/` and saves in `wipeoutxl/saves/`; keep
+them when updating.
+
+There are two entries in Ports:
 
 - **Wipeout XL:** 2x resolution at the console's 30 frames a second.
 - **Wipeout XL 60fps:** 1x resolution with in-between pictures at 60 a second.
