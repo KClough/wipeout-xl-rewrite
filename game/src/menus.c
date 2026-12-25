@@ -1402,6 +1402,9 @@ void CopyGameData(ConfigData *gameData, MenuSelection *selection, short saveSele
         StartControlledSound();
         SetCdVolume(((gameData->musicVolume * 255) / 100) & 255);
         SetSoundVolume(((gameData->effectVolume * 255) / 100) & 255);
+#ifdef __3DS__
+        { extern void PortMusicMode(int soundMode); PortMusicMode(gameData->soundMode); } /* Port: mono music (sfx.c) */
+#endif
         SetVolume(ambientVoice1, 0);
         cdFlag[0] = 1;
         break;
@@ -3932,6 +3935,9 @@ void AudioConfig(ConfigData *gameData, MenuPolys *polys, MenuSelection *selectio
             AddText(labelSound, 133, 150, 8, 0);
         }
         if (GetMenuKey(MENU_KEY_RIGHT)) {
+#ifdef __3DS__
+            if (selection->stereo == 2) selection->stereo = 1; /* Port: MONO is 2 here (sfx.c's PortMusicMode) */
+#endif
             selection->stereo--;
             if (selection->stereo < 0) {
                 selection->stereo = 0;
@@ -3945,14 +3951,24 @@ void AudioConfig(ConfigData *gameData, MenuPolys *polys, MenuSelection *selectio
                 TerminateSound();
                 SfxSetMode(sfxMode);
                 StartControlledSound();
+#ifdef __3DS__
+                { extern void PortMusicMode(int soundMode); PortMusicMode(selection->stereo); } /* Port: mono music (sfx.c) */
+#endif
             }
         }
         if (GetMenuKey(MENU_KEY_LEFT)) {
             selection->stereo++;
             if (selection->stereo >= 2) {
+#ifdef __3DS__
+                selection->stereo = selection->stereo == 2 ? 1 : 2; /* Port: (was 1, an old save's, or 2: kept) */
+#else
                 selection->stereo = 1;
+#endif
             } else {
                 Sound(8);
+#ifdef __3DS__
+                selection->stereo = 2; /* Port: MONO chosen here covers the music too */
+#endif
                 if (selection->stereo == 0) {
                     sfxMode = 4;
                 } else {
@@ -3961,6 +3977,9 @@ void AudioConfig(ConfigData *gameData, MenuPolys *polys, MenuSelection *selectio
                 TerminateSound();
                 SfxSetMode(sfxMode);
                 StartControlledSound();
+#ifdef __3DS__
+                { extern void PortMusicMode(int soundMode); PortMusicMode(selection->stereo); } /* Port: mono music (sfx.c) */
+#endif
             }
         }
         break;
@@ -6078,6 +6097,12 @@ void InitGameData(ConfigData *gameData)
         gameData->otherMusicVolume = 0x4B;
         gameData->otherEffectVolume = 0x4B;
         gameData->soundMode = 1;
+#ifdef __3DS__
+        /* Port: a new game starts with the music at 100, the effects at 90, and mono music as well as effects */
+        gameData->musicVolume = gameData->otherMusicVolume = 100;
+        gameData->effectVolume = gameData->otherEffectVolume = 90;
+        gameData->soundMode = 2;
+#endif
         gameData->shipClass = 0;
         gameData->negconCentre = 0xFF;
         turnDivisor = 0xFF;

@@ -744,6 +744,9 @@ u_char LoadCardData(char *name, int slot, ConfigData *settings)
     close(fd);
     SetCdVolume(((short)settings->musicVolume * 0xFF) / 100);
     SetSoundVolume(((short)settings->effectVolume * 0xFF) / 100);
+#ifdef __3DS__
+    { extern void PortMusicMode(int soundMode); PortMusicMode(settings->soundMode); } /* Port: mono music (sfx.c) */
+#endif
     mute = 0;
     track = settings->cdTrack;
     if (track == 1) {
@@ -909,6 +912,9 @@ int LoadCardInitData(char *name, short port, ConfigData *settings)
     close(fd);
     SetCdVolume(settings->musicVolume * 255 / 100);
     SetSoundVolume(settings->effectVolume * 255 / 100);
+#ifdef __3DS__
+    { extern void PortMusicMode(int soundMode); PortMusicMode(settings->soundMode); } /* Port: mono music (sfx.c) */
+#endif
     InitMovies();
     return 1;
 }

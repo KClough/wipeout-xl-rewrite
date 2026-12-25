@@ -87,4 +87,7 @@ void anim(char *fileName)
     StartControlledSound();
     SetSoundVolume(((gameData->effectVolume * 0xFF) / 100) & 0xFF);
     SetCdVolume(((gameData->musicVolume * 0xFF) / 100) & 0xFF);
+#ifdef __3DS__
+    { extern void PortMusicMode(int soundMode); PortMusicMode(gameData->soundMode); } /* Port: mono music (sfx.c) */
+#endif
 }

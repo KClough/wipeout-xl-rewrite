@@ -273,6 +273,9 @@ music_done:
             DrawSync(0);
             SetCdVolume((gameData->musicVolume * 0xFF) / 100);
             SetSoundVolume((gameData->effectVolume * 0xFF) / 100);
+#ifdef __3DS__
+            { extern void PortMusicMode(int soundMode); PortMusicMode(gameData->soundMode); } /* Port: mono music (sfx.c) */
+#endif
             if (menuRequested == 0) {
                 while (1) {
                     titleFrames += 1;

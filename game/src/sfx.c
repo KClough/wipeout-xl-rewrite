@@ -930,3 +930,15 @@ void SetCdVolume(int volume)
 {
     SetGlobalVolume(globalVolume, volume & 0xFF);
 }
+
+#ifdef __3DS__
+/* Port: the menu's MONO covered the sound effects only (soundMode 1, as old saves have it); on the 3DS it is
+   soundMode 2, which plays the music in mono as well: half of each side on both. */
+void PortMusicMode(int soundMode)
+{
+    u_char mix[4] = {0x80, 0, 0x80, 0}; /* left to left, left to right, right to right, right to left */
+
+    if (soundMode == 2) mix[0] = mix[1] = mix[2] = mix[3] = 0x40;
+    CdMix(mix);
+}
+#endif
