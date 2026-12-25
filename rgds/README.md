@@ -12,9 +12,9 @@ entry. Source only: bring your own disc. `./rgds/build.sh` builds `rgds/out/wipe
 
 ## Build and install
 
-In the root of this repository, on the branch `rgds`:
-
 ```sh
+git clone -b rgds https://github.com/KClough/wipeout-xl-rewrite.git
+cd wipeout-xl-rewrite
 rgds/build.sh
 ```
 
