@@ -3,8 +3,8 @@
 <p>
   <img src="https://img.shields.io/badge/tested%20on-RG%20DS%20Plus%20only-ffce5f?labelColor=1f3b47" alt="Tested only on the Anbernic RG DS Plus">
   <a href="https://github.com/Bananalinux/BananaLinux"><img src="https://img.shields.io/badge/BananaOS-tested%20on%200.8-ffce5f?labelColor=1f3b47" alt="Tested on BananaOS 0.8"></a>
-  <a href="https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.1.0"><img src="https://img.shields.io/badge/download-rgds--v0.1.0-ffce5f?labelColor=1f3b47" alt="Download RG DS Plus v0.1.0"></a>
-  <a href="https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.1.0"><img src="https://img.shields.io/github/downloads/KClough/wipeout-xl-rewrite/rgds-v0.1.0/total?label=downloads&labelColor=1f3b47&color=ffce5f" alt="Downloads of the RG DS Plus release"></a>
+  <a href="https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.2.0"><img src="https://img.shields.io/badge/download-rgds--v0.2.0-ffce5f?labelColor=1f3b47" alt="Download RG DS Plus v0.2.0"></a>
+  <a href="https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.2.0"><img src="https://img.shields.io/github/downloads/KClough/wipeout-xl-rewrite/rgds-v0.2.0/total?label=downloads&labelColor=1f3b47&color=ffce5f" alt="Downloads of the RG DS Plus release"></a>
   <img src="https://img.shields.io/badge/status-work%20in%20progress-ffce5f?labelColor=1f3b47" alt="Work in progress">
 </p>
 
@@ -20,7 +20,7 @@ entry. Bring your own disc. `./rgds/build.sh` builds `rgds/out/wipeoutxl` in an 
 
 ## Download
 
-Get `wipeoutxl-rgds-v0.1.0.zip` from the [RG DS Plus release](https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.1.0) and unzip it into the top folder of the SD card that holds BananaOS (the one with the `roms` folder in it). Then put your disc image in `roms/ports/wipeoutxl/disc/`, and restart the handheld if the game is not in Ports. To build it yourself instead, see below.
+Get `wipeoutxl-rgds-v0.2.0.zip` from the [RG DS Plus release](https://github.com/KClough/wipeout-xl-rewrite/releases/tag/rgds-v0.2.0) and unzip it into the top folder of the SD card that holds BananaOS (the one with the `roms` folder in it). Then put your disc image in `roms/ports/wipeoutxl/disc/`, and restart the handheld if the game is not in Ports. To build it yourself instead, see below.
 
 ## Build and install
 
@@ -30,15 +30,16 @@ cd wipeout-xl-rewrite
 rgds/build.sh
 ```
 
-Put your disc image in `rgds/out/ports/wipeoutxl/disc/`, then copy what is in `rgds/out/ports/` to `roms/ports/` on the
-card: the two launchers, and the `wipeoutxl/` folder with the program, the controller mapping and the disc. If the game
-is not in Ports, restart the handheld. Settings are kept in `wipeoutxl/data/` and saves in `wipeoutxl/saves/`; keep
-them when updating.
+It writes `rgds/out/ports/` and the release zip. Copy what is in `rgds/out/ports/` to `roms/ports/` on the card: the
+two launchers, and the `wipeoutxl/` folder (`launch.sh` and the program). Your disc image goes in
+`roms/ports/wipeoutxl/disc/`; without one the game says so on the screen. If the game is not in Ports, restart the
+handheld. Settings are kept in `wipeoutxl/data/` and saves in `wipeoutxl/saves/`; keep them when updating.
 
 There are two entries in Ports:
 
 - **Wipeout XL:** 2x resolution at the console's 30 frames a second.
-- **Wipeout XL 60fps:** 1x resolution with in-between pictures at 60 a second.
+- **Wipeout XL 60fps:** 1x resolution with in-between pictures at 60 a second. An empty file `60fps` in `wipeoutxl/`
+  makes the first entry do the same (the Store makes only the first).
 
 Both use two screens: the race on top, the race HUD (position, lap, times, weapon, music) on the bottom, where
 PREV/NEXT can be tapped to change the music. Alerts, the pause menu and results stay on top. An empty file named
