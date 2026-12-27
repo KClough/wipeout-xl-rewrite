@@ -21,7 +21,7 @@ docker run --rm --platform linux/arm64 -v "$PWD:/src" wipeoutxl-rgds sh -c '
 V=$(cat rgds/VERSION)
 rm -rf rgds/out/ports
 mkdir -p rgds/out/ports/wipeoutxl/disc
-cp "rgds/Wipeout XL.sh" "rgds/Wipeout XL 60fps.sh" rgds/out/ports/
+cp "rgds/Wipeout XL.sh" rgds/out/ports/
 cp rgds/out/wipeoutxl rgds/out/rgds-say rgds/wipeoutxl/* rgds/out/ports/wipeoutxl/
 echo "$V" > rgds/out/ports/wipeoutxl/VERSION
 printf 'Put your WipEout XL / 2097 disc image here: a CHD, or the CUE and its BIN.\n' > "rgds/out/ports/wipeoutxl/disc/PUT YOUR DISC HERE.txt"

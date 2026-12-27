@@ -1,7 +1,7 @@
 #!/bin/sh
 # WipEout XL (wipeout-xl-rewrite, own GLES build) for BananaOS on the RG DS Plus. Plays from your own disc image in
-# disc/; says so on the screen when there is none. RGDS_60FPS=1, or a file "60fps" in this folder: 60 pictures a
-# second at 1x scale for this run (launch-60fps.sh), instead of the saved settings.
+# disc/; says so on the screen when there is none. 60 pictures a second or twice the resolution: FAVOR in the game's
+# OPTIONS.
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR" || exit 1
 SAY="$DIR/rgds-say"
@@ -24,13 +24,6 @@ export SDL_VIDEO_DRIVER=kmsdrm SDL_AUDIO_DRIVER=alsa
 export WIPEOUT_DECODED_CACHE=${WIPEOUT_DECODED_CACHE:-0}
 export WIPEOUT_QUIT_COMBO=1 WIPEOUT_DISPLAY="${BANANA_TOP:-DSI-2}"
 [ -f "$DIR/gamecontrollerdb.txt" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$DIR/gamecontrollerdb.txt"
-# 60 pictures a second at 1x: two settings overridden for this run only (put back afterwards, in case the game saved
-# its settings meanwhile)
-INI="$DIR/data/Psygnosis/WipeoutXL/wipeoutxl.ini"
-if [ -n "$RGDS_60FPS" ] || [ -f "$DIR/60fps" ]; then
-  rate=$(sed -n 's/^frame_rate = //p' "$INI" 2>/dev/null); scale=$(sed -n 's/^render_scale = //p' "$INI" 2>/dev/null)
-  export WIPEOUT_FRAME_RATE=vsync WIPEOUT_RENDER_SCALE=1
-fi
 # two screens: the race HUD on the bottom one (tap it for the music), unless a file "single-screen" is in the folder
 BL=/sys/class/backlight/backlight0/bl_power
 if [ ! -f "$DIR/single-screen" ]; then
@@ -42,7 +35,6 @@ fi
 T0=$(date +%s)
 ./${WIPEOUT_BIN:-wipeoutxl} --fullscreen --save-dir "$DIR/saves" --disc "$DISC" > "$DIR/log.txt" 2>&1
 S=$?
-[ -n "$rate" ] && sed -i "s/^frame_rate = .*/frame_rate = $rate/; s/^render_scale = .*/render_scale = $scale/" "$INI"
 # it quit at once with an error: the disc, most likely; the log's end on the screen
 if [ $S -ne 0 ] && [ $(( $(date +%s) - T0 )) -lt 15 ]; then
   "$SAY" --wait --yes "Back" --no "" "WipEout XL stopped" "It quit as it started. The end of its log:" "" \
