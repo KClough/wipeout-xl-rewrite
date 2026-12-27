@@ -103,6 +103,7 @@ static SDL_Window *WindowOn(SDL_DisplayID display, const char *title, int width,
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <time.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_fourcc.h>
@@ -111,7 +112,7 @@ static SDL_Window *WindowOn(SDL_DisplayID display, const char *title, int width,
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 extern unsigned int portWindowFramebufferOverride; /* render/device_gl.c */
-#define BOTTOM_BUFFERS 3
+#define BOTTOM_BUFFERS 4 /* on the panel, on its way there (BottomFlipper), waiting, being drawn */
 static struct {
     int fd;
     uint32_t crtc, connector, width, height;
@@ -122,8 +123,8 @@ static struct {
         EGLImageKHR image;
         GLuint renderbuffer, framebuffer;
     } buf[BOTTOM_BUFFERS];
-    int next, shown, pending, modeSet, open;
-} bottom = {.fd = -1, .shown = -1, .pending = -1};
+    int next, shown, pending, flipping, modeSet, open;
+} bottom = {.fd = -1, .shown = -1, .pending = -1, .flipping = -1};
 static int touchFd = -1, touchMinX, touchMaxX = 1, touchMinY, touchMaxY = 1, touchSwapXY, touchFlipX, touchFlipY;
 static int touchDown, touchX, touchY, touchTapped, touchTapX, touchTapY, touchTapAge;
 
@@ -244,6 +245,75 @@ static int BottomBuffers(void)
     return 1;
 }
 
+/* The top panel's refresh (its CRTC: the active one that is not the bottom's). */
+static int PanelRefresh(uint64_t *when, uint32_t *sequence)
+{
+    static int pipe = -2;
+    union drm_wait_vblank wait;
+
+    if (bottom.fd < 0) return 0;
+    if (pipe == -2) {
+        struct drm_mode_card_res res = {0};
+        uint32_t crtcs[8];
+
+        pipe = -1;
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETRESOURCES, &res) || res.count_crtcs > 8) return 0;
+        res.crtc_id_ptr = (uintptr_t)crtcs;
+        res.count_connectors = res.count_encoders = res.count_fbs = 0;
+        if (DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETRESOURCES, &res)) return 0;
+        for (uint32_t i = 0; i < res.count_crtcs; i++) {
+            struct drm_mode_crtc c = {.crtc_id = crtcs[i]};
+            if (crtcs[i] != bottom.crtc && !DrmIoctl(bottom.fd, DRM_IOCTL_MODE_GETCRTC, &c) && c.mode_valid) pipe = (int)i;
+        }
+        SDL_Log("top panel: pipe %d", pipe);
+    }
+    if (pipe < 0) return 0;
+    memset(&wait, 0, sizeof(wait));
+    wait.request.type = _DRM_VBLANK_RELATIVE | ((uint32_t)pipe << _DRM_VBLANK_HIGH_CRTC_SHIFT & _DRM_VBLANK_HIGH_CRTC_MASK);
+    if (DrmIoctl(bottom.fd, DRM_IOCTL_WAIT_VBLANK, &wait)) {
+        SDL_Log("top panel: no refresh times (%d)", errno);
+        pipe = -1;
+        return 0;
+    }
+    *when = (uint64_t)wait.reply.tval_sec * 1000000000ull + (uint64_t)wait.reply.tval_usec * 1000ull; /* CLOCK_MONOTONIC */
+    *sequence = wait.reply.sequence;
+    return 1;
+}
+
+static uint64_t Monotonic(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+/* The refresh's period measured over the refreshes since the first asked for. */
+int PortPanelRefresh(uint64_t *when, uint32_t *sequence, double *period)
+{
+    static uint64_t firstWhen;
+    static uint32_t firstSequence;
+
+    if (!PanelRefresh(when, sequence)) return 0;
+    if (!firstWhen || *sequence < firstSequence) {
+        firstWhen = *when;
+        firstSequence = *sequence;
+    }
+    *period = *sequence - firstSequence > 60 ? (double)(*when - firstWhen) / (*sequence - firstSequence) : 16666667.0;
+    return 1;
+}
+
+int64_t PortPanelPhase(int64_t *period)
+{
+    uint64_t when;
+    uint32_t sequence;
+    double p;
+
+    if (!bottom.open || !PortPanelRefresh(&when, &sequence, &p)) return -1;
+    *period = (int64_t)p;
+    return ((int64_t)(Monotonic() - when) % *period + *period) % *period;
+}
+
 static void BottomOpen(SDL_WindowFlags flags)
 {
     const char *name = SDL_getenv("WIPEOUT_BOTTOM_DISPLAY");
@@ -300,17 +370,80 @@ void PortBottomShow(void)
     bottom.pending = bottom.next;
     for (i = 1; i <= BOTTOM_BUFFERS; i++) {
         int b = (bottom.pending + i) % BOTTOM_BUFFERS;
-        if (b != bottom.shown && b != bottom.pending) break;
+        if (b != bottom.shown && b != bottom.pending && b != bottom.flipping) break;
     }
     bottom.next = (bottom.pending + i) % BOTTOM_BUFFERS;
+}
+
+/* The flip on a thread of its own: the call waits for the top's picture still being drawn where that drew into the
+   video memory's texture too (4 to 8 ms of the game's 33 in Valparaiso, whose texture changes in each frame). */
+static struct { SDL_Semaphore *go; SDL_AtomicInt state; int result; } flipper; /* state: 0 idle, 1 asked, 2 done */
+
+static int BottomFlip(int i)
+{
+    struct drm_mode_crtc_page_flip flip = {.crtc_id = bottom.crtc, .fb_id = bottom.buf[i].fb, .flags = 0};
+
+    if (ioctl(bottom.fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip)) {
+        static int logged;
+        if (errno != EBUSY && logged++ < 10) SDL_Log("bottom: page flip %d", errno);
+        return 0;
+    }
+    return 1;
+}
+
+static int SDLCALL BottomFlipper(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        SDL_WaitSemaphore(flipper.go);
+        if (SDL_GetAtomicInt(&flipper.state) != 1) continue;
+        flipper.result = BottomFlip(bottom.flipping);
+        SDL_SetAtomicInt(&flipper.state, 2);
+    }
+    return 0;
+}
+
+static int BottomThreaded(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *value = SDL_getenv("WIPEOUT_BOTTOM_THREAD");
+        SDL_Thread *thread = NULL;
+
+        if (!value || SDL_atoi(value)) {
+            flipper.go = SDL_CreateSemaphore(0);
+            thread = flipper.go ? SDL_CreateThread(BottomFlipper, "bottom flip", NULL) : NULL;
+            if (thread) SDL_DetachThread(thread);
+        }
+        on = thread != NULL;
+    }
+    return on;
+}
+
+/* before the device is closed: no flip on its way */
+static void BottomFlipsDone(void)
+{
+    for (int i = 0; i < 200 && SDL_GetAtomicInt(&flipper.state) == 1; i++) SDL_Delay(1);
 }
 
 /* gpu_renderer.c, after each top swap: the bottom's waiting picture to the panel at its next refresh (no event: SDL
    owns the DRM device's events; a flip still busy is tried again after the next swap) */
 void PortBottomCommit(void)
 {
-    int i = bottom.pending;
+    int i;
 
+    if (SDL_GetAtomicInt(&flipper.state) == 1) return; /* (the flip before is still on its way: after the next swap) */
+    if (SDL_GetAtomicInt(&flipper.state) == 2) {
+        if (flipper.result) {
+            bottom.shown = bottom.flipping;
+        } else if (bottom.pending < 0) {
+            bottom.pending = bottom.flipping; /* (refused: again, unless a newer picture waits) */
+        }
+        bottom.flipping = -1;
+        SDL_SetAtomicInt(&flipper.state, 0);
+    }
+    i = bottom.pending;
     if (i < 0) return;
     if (!bottom.modeSet) {
         struct drm_mode_crtc crtc = {.crtc_id = bottom.crtc, .fb_id = bottom.buf[i].fb, .mode_valid = 1,
@@ -326,12 +459,14 @@ void PortBottomCommit(void)
         static int noFlip = -1;
         if (noFlip < 0) noFlip = SDL_getenv("WIPEOUT_BOTTOM_NOFLIP") != NULL; /* (test) */
         if (noFlip) { bottom.pending = -1; return; }
-        struct drm_mode_crtc_page_flip flip = {.crtc_id = bottom.crtc, .fb_id = bottom.buf[i].fb, .flags = 0};
-        if (ioctl(bottom.fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip)) {
-            static int logged;
-            if (errno != EBUSY && logged++ < 10) SDL_Log("bottom: page flip %d", errno);
+        if (BottomThreaded()) {
+            bottom.flipping = i;
+            bottom.pending = -1;
+            SDL_SetAtomicInt(&flipper.state, 1);
+            SDL_SignalSemaphore(flipper.go);
             return;
         }
+        if (!BottomFlip(i)) return;
     }
     bottom.shown = i;
     bottom.pending = -1;
@@ -557,6 +692,9 @@ void PortVideoShutdown(void)
         SDL_GL_DestroyContext(context);
     }
     if (window) {
+#ifdef PORT_DUAL_SCREEN
+        BottomFlipsDone();
+#endif
         SDL_DestroyWindow(window);
     }
 }

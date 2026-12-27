@@ -521,6 +521,10 @@ int GpuInit(void)
     return 1;
 }
 
+#ifdef PORT_GLES
+static void UploadAll(void);
+static int BatchSamples(const RenderRect *r);
+#endif
 static void PalettesChanged(void)
 {
     if (++paletteEpoch == 0) {
@@ -528,6 +532,52 @@ static void PalettesChanged(void)
         paletteEpoch = 1;
     }
 }
+
+#ifdef PORT_GLES
+/* The rectangles of video memory (first half) the CPU changed since the texture had them, none over another. One
+   rectangle around all of them, as elsewhere, also took in the screen's clear each frame: a race with an animated
+   palette sent 220 KB for the 32 bytes that changed. */
+#define DIRTY_RECTS 96
+static RenderRect dirtyRects[DIRTY_RECTS];
+static int dirtyCount;
+
+/* Takes (x, y, w, h) out of the changed rectangles: up to four remain of each. */
+static void DirtyRemove(int x, int y, int w, int h)
+{
+    RenderRect kept[DIRTY_RECTS * 2];
+    int count = 0;
+
+    for (int i = 0; i < dirtyCount; i++) {
+        RenderRect r = dirtyRects[i];
+        int left = SDL_max(r.x, x), right = SDL_min(r.x + r.w, x + w);
+        int top = SDL_max(r.y, y), bottom = SDL_min(r.y + r.h, y + h);
+
+        if (left >= right || top >= bottom) {
+            kept[count++] = r;
+        } else {
+            if (top > r.y) kept[count++] = (RenderRect){r.x, r.y, r.w, top - r.y};
+            if (bottom < r.y + r.h) kept[count++] = (RenderRect){r.x, bottom, r.w, r.y + r.h - bottom};
+            if (left > r.x) kept[count++] = (RenderRect){r.x, top, left - r.x, bottom - top};
+            if (right < r.x + r.w) kept[count++] = (RenderRect){right, top, r.x + r.w - right, bottom - top};
+        }
+        if (count > DIRTY_RECTS * 2 - 4) break;
+    }
+    if (count >= DIRTY_RECTS || count > DIRTY_RECTS * 2 - 4) {
+        /* too many pieces: all of them now, as they are */
+        UploadAll();
+        return;
+    }
+    memcpy(dirtyRects, kept, (size_t)count * sizeof(*kept));
+    dirtyCount = count;
+}
+
+static void DirtyAdd(int x, int y, int w, int h)
+{
+    if (dirtyCount >= DIRTY_RECTS - 8) UploadAll();
+    DirtyRemove(x, y, w, h);
+    dirtyRects[dirtyCount++] = (RenderRect){x, y, w, h};
+}
+#endif
 
 void GpuVramChanged(int x, int y, int w, int h)
 {
@@ -549,6 +599,9 @@ void GpuVramChanged(int x, int y, int w, int h)
     { static int logged = -1; if (logged < 0) logged = SDL_getenv("WIPEOUT_UPLOAD_LOG") ? 0 : 100000;
       if (logged < 3000) { logged++; fprintf(stderr, "vramchanged %d %d %d %d field %llu\n", x, y, right - x, bottom - y,
                                                (unsigned long long)PsxFieldCount()); } }
+#ifdef PORT_GLES
+    DirtyAdd(x, y, right - x, bottom - y);
+#else
     if (!vramDirty) {
         dirtyLeft = x;
         dirtyTop = y;
@@ -561,6 +614,7 @@ void GpuVramChanged(int x, int y, int w, int h)
         dirtyRight = SDL_max(dirtyRight, right);
         dirtyBottom = SDL_max(dirtyBottom, bottom);
     }
+#endif
 }
 
 static void Flush(void);
@@ -610,6 +664,22 @@ static void UploadVram(void)
                         psxVramHigh);
         vramHighDirty = 0;
     }
+#ifdef PORT_GLES
+    /* only what the batch samples: the rest (the screen's clears) stays until something does */
+    {
+        RenderRect now[DIRTY_RECTS];
+        int count = 0, left = 0;
+
+        for (int i = 0; i < dirtyCount; i++) {
+            if (BatchSamples(&dirtyRects[i])) now[count++] = dirtyRects[i];
+            else dirtyRects[left++] = dirtyRects[i];
+        }
+        dirtyCount = left;
+        if (count && !RgPatchTexture(vramTexture, now, count, &psxVram[0][0], VRAM_WIDTH)) {
+            SDL_Log("video memory update failed");
+        }
+    }
+#else
     if (!vramDirty) {
         return;
     }
@@ -624,6 +694,7 @@ static void UploadVram(void)
     }
     vramDirty = 0;
     dirtyLeft = dirtyTop = dirtyRight = dirtyBottom = 0;
+#endif
 }
 
 /* ---- widescreen ---- */
@@ -790,6 +861,41 @@ void GpuBackdrop(int on)
     backdropNext = on;
 }
 
+/* ---- the displayed area, watched (GpuDisplayTouched) ---- */
+static int watched[4], touched;
+
+static void Touch(int x, int y, int w, int h)
+{
+    if (x < watched[0] + watched[2] && x + w > watched[0] && y < watched[1] + watched[3] && y + h > watched[1]) {
+        touched = 1;
+    }
+}
+
+int GpuDisplayTouched(int x, int y, int w, int h)
+{
+    if (x < 0) {
+        return touched;
+    }
+    watched[0] = x;
+    watched[1] = y;
+    watched[2] = w;
+    watched[3] = h;
+    touched = 0;
+    return 0;
+}
+
+void GpuKick(void)
+{
+#ifdef PORT_GLES
+    RgKick();
+#endif
+}
+
+void GpuPictureKept(void)
+{
+    drawnSincePresent = 1;
+}
+
 /* The framebuffer the next primitives go to, its viewport and the draw area's scissor. */
 static void BindTarget(void)
 {
@@ -804,6 +910,7 @@ static void BindTarget(void)
         return;
     }
 #endif
+    Touch(areaX, areaY, areaW, areaH);
     if (areaWide) {
         /* a draw area across the screen reaches over the sides as well: a race's scene, and in a menu what fills
            them and the panels that slide out to the window's edges and back */
@@ -967,6 +1074,33 @@ static void DecodeBatch(void)
    The game loads a whole screen into its next draw buffer every frame, which no texture reads;
    uploading it only when a batch samples it saves a GPU wait (Mali) or a whole-texture copy each
    frame. Queued batches that didn't sample it are unaffected by a later upload. */
+#ifdef PORT_GLES
+static int BatchSamples(const RenderRect *r)
+{
+    const BatchVertex *last = NULL;
+
+    for (int i = 0; i < batchCount; i += 3) {
+        const BatchVertex *v = &batch[i];
+        if (!v->mode[0]) continue;
+        /* (neighbours mostly share page and palette) */
+        if (last && !memcmp(last->texture, v->texture, sizeof(v->texture)) && last->mode[2] == v->mode[2]) continue;
+        last = v;
+        if (WrappedOverlap(v->texture[0], v->mode[2] == 0 ? 64 : v->mode[2] == 1 ? 128 : 256, r->x, r->w) &&
+            WrappedOverlap(v->texture[1], 256, r->y, r->h)) return 1;
+        if (v->mode[2] < 2 && WrappedOverlap(v->texture[2], v->mode[2] ? 256 : 16, r->x, r->w) &&
+            WrappedOverlap(v->texture[3], 1, r->y, r->h)) return 1;
+    }
+    return 0;
+}
+
+static void UploadAll(void)
+{
+    if (dirtyCount && !RgPatchTexture(vramTexture, dirtyRects, dirtyCount, &psxVram[0][0], VRAM_WIDTH)) {
+        SDL_Log("video memory update failed");
+    }
+    dirtyCount = 0;
+}
+#else
 static int BatchSamplesDirty(void)
 {
     int w, h;
@@ -983,6 +1117,8 @@ static int BatchSamplesDirty(void)
     }
     return 0;
 }
+
+#endif
 
 static void QueueBatch(void);
 static void FlushBatch(void)
@@ -1013,7 +1149,11 @@ static void QueueBatch(void)
 {
     DrawRange *range;
 
+#ifdef PORT_GLES
+    if (vramHighDirty || dirtyCount) UploadVram();
+#else
     if (vramHighDirty || (vramDirty && BatchSamplesDirty())) UploadVram();
+#endif
     DecodeBatch();
     if (queuedCount + batchCount > queuedCapacity) {
         queuedCapacity = SDL_max(queuedCapacity * 2, queuedCount + batchCount);
@@ -1598,6 +1738,7 @@ static void Clear(int x, int y, int w, int h, RgBits buffers, uint8_t r, uint8_t
     RgBits needed;
 
     Flush();
+    Touch(x, y, w, h);
     RgEnable(RG_SCISSOR_TEST);
     RgClearColor(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
     RgDepthMask(RG_TRUE);
@@ -1633,6 +1774,30 @@ void GpuClearDepth(int x, int y, int w, int h)
 {
     Clear(x, y, w, h, RG_DEPTH_BUFFER_BIT, 0, 0, 0);
 }
+
+#ifdef PORT_GLES
+/* The drawn picture into video memory for a texture of it (the video screens beside Vostok Island's and Spilskinanke's
+   track, each frame), without the CPU waiting for the GPU to draw it first: the GPU copies it. psxVram keeps what it
+   had; whoever reads it there goes through GpuReadBack. 0: not possible, read it back. */
+int GpuPictureToTexture(int x, int y, int w, int h)
+{
+    if (decodedCacheEnabled || HdTexActive() || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > VRAM_WIDTH ||
+        y + h > VRAM_HEIGHT) {
+        return 0;
+    }
+    /* the console's mask bits are not in the picture: a clear leaves none, anything else goes the old way */
+    for (int j = 0; j < h; j++) {
+        uint16_t bits = 0;
+        const uint16_t *row = &psxVram[y + j][x];
+        for (int i = 0; i < w; i++) bits |= row[i];
+        if (bits & 0x8000) return 0;
+    }
+    Flush();
+    SyncWide();
+    DirtyRemove(x, y, w, h);
+    return RgPictureToTexture(vramTexture, colour, x, y, w, h, scale);
+}
+#endif
 
 /* Reads drawn pixels back into video memory (15-bit, each the framebuffer's
    pixel at the centre of the console pixel). */
@@ -1703,6 +1868,7 @@ void GpuWriteFramebuffer(int x, int y, int w, int h)
         return;
     }
     Flush();
+    Touch(x, y, w, h);
     if (!texture) {
         RgGenTextures(1, &texture);
         RgGenFramebuffers(1, &readFramebuffer);
@@ -1744,6 +1910,7 @@ void GpuMoveFramebuffer(int x, int y, int w, int h, int toX, int toY)
         return;
     }
     Flush();
+    Touch(toX, toY, w, h);
     SyncWide();
     if (!texture) {
         RgGenTextures(1, &texture);
@@ -2044,7 +2211,7 @@ static void Present(int x, int y, int w, int h, int interpolated)
         bottomStale |= fresh;
         PresentBottom(x, y, w, h);
         Uint64 t2 = SDL_GetTicksNS();
-        portGlStats[1][2] += t1 - t0; /* (test: the bottom's flip in up_ms, its drawing in rd_ms) */
+        portGlStats[0][0]++; portGlStats[0][2] += t1 - t0; /* (test: the bottom's flip in arr_ms, its drawing in rd_ms) */
         portGlStats[2][2] += t2 - t1;
     }
 #endif

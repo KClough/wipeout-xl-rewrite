@@ -93,6 +93,63 @@ void PsxEndPresentation(void)
     }
 }
 
+/* The fields follow the clock at 59.94 a second and the panel refreshes at its own 60 or so, so the game's pictures
+   drifted across the panel's refresh every quarter of a minute, and for some seconds each time a picture a little
+   late or early was seen one refresh late. The fields are held a little after the refresh instead (a change of the
+   game's speed of the difference of the two rates, some 0.1 %; at most 0.2 %). */
+static void HoldPhase(void)
+{
+#ifdef PORT_DUAL_SCREEN
+    static int on = -1;
+    static const int after = 700; /* us: soon after, for a picture has the time to the next refresh to be drawn */
+    int64_t period, phase, off;
+
+    if (on < 0) {
+        const char *value = SDL_getenv("WIPEOUT_PHASE_LOCK");
+        on = value ? SDL_atoi(value) != 0 : 1;
+    }
+    if (!on || portConfig.hidden || !startTicks || portPal || PortLinkRole() != LINK_NONE ||
+        (portSettings.frameRate != FRAME_RATE_CONSOLE && portSettings.frameRate != FRAME_RATE_VSYNC) ||
+        (phase = PortPanelPhase(&period)) < 0) {
+        return;
+    }
+    if (period < 16400000 || period > 16900000) {
+        return; /* (another panel) */
+    }
+    /* where in the panel's refresh the next field is due */
+    off = (phase + (int64_t)(startTicks + (uint64_t)((fields - paceField) * FIELD_SECONDS * 1e9)) -
+           (int64_t)SDL_GetTicksNS() - (int64_t)after * 1000) % period;
+    if (off > period / 2) {
+        off -= period;
+    } else if (off < -period / 2) {
+        off += period;
+    }
+    startTicks -= SDL_clamp(off / 50, -33000, 33000);
+#endif
+}
+
+/* The pictures of the fields alone, when the panel refreshes as often as the fields pass (the fields held to its
+   refresh, HoldPhase): the first of a frame's two halfway to it, the second the frame itself. More of them between,
+   as on displays of other rates, only fill the queue to the panel: each waits for the one before to be seen, and with
+   the processor's time short the game fell behind and left out pictures (45 a second with a quarter of the processor
+   idle). Placed by the clock they also moved unevenly, by when the game's own work happened to end. */
+int PsxPicturePerField(void)
+{
+#ifdef PORT_DUAL_SCREEN
+    static int on = -1;
+    int64_t period;
+
+    if (on < 0) {
+        const char *value = SDL_getenv("WIPEOUT_PICTURE_PER_FIELD");
+        on = value ? SDL_atoi(value) != 0 : 1;
+    }
+    return on && portSettings.frameRate == FRAME_RATE_VSYNC && !portPal && PortLinkRole() == LINK_NONE &&
+           PortPanelPhase(&period) >= 0 && period > 16400000 && period < 16900000;
+#else
+    return 0;
+#endif
+}
+
 static void Pace(void)
 {
     uint64_t now, due;
@@ -113,11 +170,12 @@ static void Pace(void)
     if (!startTicks) {
         startTicks = SDL_GetTicksNS();
     }
+    HoldPhase();
     due = startTicks + (uint64_t)((fields - paceField) * FIELD_SECONDS * 1e9);
     now = SDL_GetTicksNS();
     PortSwapInterval(portSettings.frameRate == FRAME_RATE_CONSOLE || portSettings.frameRate == FRAME_RATE_VSYNC ||
                      !PsxInterpolationOn());
-    if (due > now && PsxCanInterpolate()) {
+    if (due > now && PsxCanInterpolate() && !PsxPicturePerField()) {
         /* frame interpolation: pictures between the game's frames until the field is due, as many as the
            settings allow (each waits for the display's refresh with VSync) */
         while ((now = SDL_GetTicksNS()) < due) {
@@ -138,10 +196,19 @@ static void Pace(void)
         }
     } else if (due > now) {
         SDL_DelayPrecise(due - now);
-    } else if (now - due > 250000000ull) {
-        /* far behind (the host stalled): don't rush to catch up */
+    } else if (now - due > (PsxRaceShown() ? 50000000ull : 250000000ull)) {
+        /* far behind (the host stalled): don't rush to catch up. In a race on a slow device already from three fields
+           on: catching up 0.13 s took 2 s of a third of the pictures, far more visible than the pause itself. */
         startTicks += now - due;
     }
+}
+
+/* How many fields the game is behind the clock. */
+double PsxFieldsLate(void)
+{
+    uint64_t now = SDL_GetTicksNS(), due = startTicks + (uint64_t)((fields - paceField) * FIELD_SECONDS * 1e9);
+
+    return startTicks && now > due ? (double)(now - due) / (FIELD_SECONDS * 1e9) : 0.0;
 }
 
 /* One field passes. */
@@ -157,7 +224,9 @@ static void Field(void)
     /* Rendering can take longer than a field. Service overdue fields without presenting again,
        so GPU load reduces displayed frames rather than slowing the simulation clock. The slave
        is paced by its master, and deterministic captures must still include every field. */
-    if (!startTicks || portConfig.fixedStep || PortLinkRole() == LINK_SLAVE ||
+    if (PsxFieldShown()) {
+        /* (shown at the game's swap) */
+    } else if (!startTicks || portConfig.fixedStep || PortLinkRole() == LINK_SLAVE ||
         SDL_GetTicksNS() <= startTicks + (uint64_t)((fields - paceField + 0.5) * FIELD_SECONDS * 1e9)) {
         uint64_t began = SDL_GetTicksNS();
         int shown = PortShownFrames();

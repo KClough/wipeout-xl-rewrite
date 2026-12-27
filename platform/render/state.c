@@ -533,6 +533,19 @@ void RgTexSubImage3D(int kind, int level, int x, int y, int layer, int w, int h,
         }
     }
 }
+#ifdef PORT_GLES
+/* (one backend here: no copy kept for a switch) */
+int RgPatchTexture(RgHandle image, const RenderRect *rects, int count, const uint16_t *pixels, int rowTexels) {
+    extern int PortGlPatch(RenderDevice *, uintptr_t, const RenderRect *, int, const uint16_t *, int);
+    images[image].dirty = 1;
+    return PortGlPatch(&device, images[image].native, rects, count, pixels, rowTexels);
+}
+int RgPictureToTexture(RgHandle image, RgHandle picture, int x, int y, int w, int h, int scale) {
+    extern int PortGlPictureToVram(RenderDevice *, uintptr_t, uintptr_t, RenderRect, int);
+    images[image].dirty = 1;
+    return PortGlPictureToVram(&device, images[image].native, images[picture].native, (RenderRect){x, y, w, h}, scale);
+}
+#endif
 void RgTexSubImage2D(int kind, int level, int x, int y, int w, int h, int format, int type,
                      const void *data) {
     RgTexSubImage3D(kind, level, x, y, 0, w, h, 1, format, type, data);
@@ -828,6 +841,12 @@ void RgReadPixels(int x, int y, int w, int h, int format, int type, void *pixels
     }
 }
 void RgFinish(void) { device.ops->finish(&device); }
+#ifdef PORT_GLES
+void RgKick(void) {
+    extern void PortGlKick(void);
+    PortGlKick();
+}
+#endif
 void RgFlush(void) { device.ops->finish(&device); }
 
 void RgDrawUI(RgHandle vertices, RgHandle indices, RgHandle image, RenderRect clip, int width,

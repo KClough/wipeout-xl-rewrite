@@ -111,6 +111,9 @@ void GpuClearDepth(int x, int y, int w, int h);
 /* Brings psxVram up to date with what was drawn into the rectangle (before
    the CPU reads or copies it). */
 void GpuReadBack(int x, int y, int w, int h);
+#ifdef PORT_GLES
+int GpuPictureToTexture(int x, int y, int w, int h);
+#endif
 /* Puts pixels the CPU wrote to video memory (LoadImage, MoveImage) into the
    drawn picture as well. */
 void GpuWriteFramebuffer(int x, int y, int w, int h);
@@ -118,6 +121,10 @@ void GpuWriteFramebuffer(int x, int y, int w, int h);
 void GpuMoveFramebuffer(int x, int y, int w, int h, int toX, int toY);
 /* Finishes the frame's drawing (before presenting). */
 void GpuFlush(void);
+void GpuKick(void);        /* what was drawn so far to the GPU now */
+void GpuPictureKept(void); /* the game's frame was not drawn: the picture between frames before it stands for it */
+/* Watches a displayed area for being drawn to (w > 0); x < 0: whether it was since. */
+int GpuDisplayTouched(int x, int y, int w, int h);
 #ifdef PORT_DUAL_SCREEN
 /* A second screen for a race's HUD (gpu_renderer.c): whether it is open, and the tables about to be drawn
    (libgpu.c: a race's or not), from whose first HUD packet the HUD is drawn afresh */

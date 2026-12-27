@@ -15,6 +15,7 @@ EM_JS(void, WebFrameSubmitted, (void), { Module.gamePresentation.submitted(GLctx
 typedef struct GlImage {
     GLuint name;
     RenderImageDesc desc;
+    int filled; /* Upload wrote into it */
 } GlImage;
 typedef struct GlProgram {
     GLuint name;
@@ -215,7 +216,10 @@ static int Upload(RenderDevice *d, uintptr_t p, RenderRect r, int layer, const v
         const char *v = SDL_getenv("WIPEOUT_UPLOAD_FINISH");
         finishFirst = v ? SDL_atoi(v) != 0 : 1;
     }
-    if (finishFirst) glFinish();
+    /* (not for one just made, which the GPU cannot be reading: the replaced palettes of an animated texture are a new
+       16 x 1 one in each frame, and the wait took 4 to 8 ms of it) */
+    if (finishFirst && (im->filled || im->desc.layers > 1)) glFinish();
+    im->filled = 1;
     glBindTexture(target, im->name);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(rowBytes / bpp));
@@ -239,6 +243,130 @@ static int Upload(RenderDevice *d, uintptr_t p, RenderRect r, int layer, const v
     return glGetError() == GL_NO_ERROR;
 #endif
 }
+#ifdef PORT_GLES
+/* Video memory changed on the GPU's own timeline (gpu_renderer.c). Writing into the texture directly, or reading a
+   picture back, needs the CPU to wait until the GPU is done with the frames before; here the new texels go into a
+   small texture of their own and the GPU draws them into video memory, in order with everything else it draws. */
+static GLuint patchProgram, pictureProgram, smallProgram, patchFramebuffer, patchArray, patchTexture;
+static GLint patchFrom, patchScale, smallRect, smallTexels;
+#define SMALL_TEXELS 256 /* (a palette, a row of the waterfall: with the draw itself, as uniforms) */
+static GLuint PatchProgram(const char *fragment)
+{
+    static const char vertex[] =
+        "void main() {\n"
+        "    gl_Position = vec4(float((gl_VertexID << 1) & 2) * 2.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n";
+    GLuint vs = Shader(GL_VERTEX_SHADER, vertex), fs = Shader(GL_FRAGMENT_SHADER, fragment), name;
+    GLint ok = 0;
+    if (!vs || !fs) return 0;
+    name = glCreateProgram();
+    glAttachShader(name, vs);
+    glAttachShader(name, fs);
+    glLinkProgram(name);
+    glGetProgramiv(name, GL_LINK_STATUS, &ok);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return ok ? name : 0;
+}
+static int PatchBegin(GlDevice *g, GlImage *vram)
+{
+    if (!patchProgram) {
+        patchProgram = PatchProgram("precision highp float; precision highp int; precision highp usampler2D;\n"
+                                    "uniform usampler2D source; uniform ivec2 from; out uint texel;\n"
+                                    "void main() { texel = texelFetch(source, ivec2(gl_FragCoord.xy) - from, 0).r; }\n");
+        pictureProgram = PatchProgram(
+            "precision highp float; precision highp int; precision highp sampler2D;\n"
+            "uniform sampler2D source; uniform int scale; out uint texel;\n"
+            "void main() {\n" /* (the picture's pixel at the console pixel's centre, as GpuReadBack's) */
+            "    uvec3 c = uvec3(texelFetch(source, ivec2(gl_FragCoord.xy) * scale + scale / 2, 0).rgb * 255.0 + 0.5) >> 3u;\n"
+            "    texel = c.r | c.g << 5u | c.b << 10u;\n"
+            "}\n");
+        smallProgram = PatchProgram(
+            "precision highp float; precision highp int;\n"
+            "uniform ivec3 rect; uniform highp uvec4 texels[32]; out uint texel;\n"
+            "void main() {\n"
+            "    ivec2 at = ivec2(gl_FragCoord.xy) - rect.xy;\n"
+            "    int i = at.y * rect.z + at.x;\n"
+            "    texel = texels[i >> 3][(i >> 1) & 3] >> uint((i & 1) << 4) & 0xffffu;\n"
+            "}\n");
+        if (!patchProgram || !pictureProgram || !smallProgram) return 0;
+        smallRect = glGetUniformLocation(smallProgram, "rect");
+        smallTexels = glGetUniformLocation(smallProgram, "texels");
+        patchFrom = glGetUniformLocation(patchProgram, "from");
+        patchScale = glGetUniformLocation(pictureProgram, "scale");
+        glGenFramebuffers(1, &patchFramebuffer);
+        glGenVertexArrays(1, &patchArray);
+    }
+    g->valid = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, patchFramebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, vram->name, 0);
+    glBindVertexArray(patchArray);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(1, 1, 1, 1);
+    return 1;
+}
+void PortGlKick(void) { glFlush(); }
+/* The rectangles of video memory `pixels` (rows of rowTexels) that changed. */
+int PortGlPatch(RenderDevice *d, uintptr_t vram, const RenderRect *rects, int count, const uint16_t *pixels, int rowTexels)
+{
+    unsigned long long start = SDL_GetTicksNS();
+    GLuint program = 0;
+
+    if (!PatchBegin(d->data, Image(vram))) return 0;
+    for (int i = 0; i < count; i++) {
+        RenderRect r = rects[i];
+        const uint16_t *from = pixels + (size_t)r.y * rowTexels + r.x;
+        int isSmall = r.w * r.h <= SMALL_TEXELS;
+
+        if (program != (isSmall ? smallProgram : patchProgram)) {
+            program = isSmall ? smallProgram : patchProgram;
+            glUseProgram(program);
+        }
+        glViewport(r.x, r.y, r.w, r.h);
+        if (isSmall) {
+            uint32_t words[SMALL_TEXELS / 2] = {0};
+            int n = 0;
+
+            for (int y = 0; y < r.h; y++) {
+                for (int x = 0; x < r.w; x++, n++) words[n >> 1] |= (uint32_t)from[y * rowTexels + x] << ((n & 1) << 4);
+            }
+            glUniform3i(smallRect, r.x, r.y, r.w);
+            glUniform4uiv(smallTexels, (n + 7) >> 3, words);
+        } else {
+            /* a texture of its own each time: one the GPU may still be reading would be waited for or copied */
+            if (patchTexture) glDeleteTextures(1, &patchTexture);
+            glGenTextures(1, &patchTexture);
+            glBindTexture(GL_TEXTURE_2D, patchTexture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, rowTexels);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, r.w, r.h, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, from);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glUniform2i(patchFrom, r.x, r.y);
+        }
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        portGlStats[1][0]++;
+        portGlStats[1][1] += (unsigned long long)r.w * r.h * 2;
+    }
+    portGlStats[1][2] += SDL_GetTicksNS() - start;
+    return glGetError() == GL_NO_ERROR;
+}
+/* The drawn picture's rectangle (console pixels) into video memory as 15-bit texels, at the same place. */
+int PortGlPictureToVram(RenderDevice *d, uintptr_t vram, uintptr_t picture, RenderRect r, int scale)
+{
+    if (!PatchBegin(d->data, Image(vram))) return 0;
+    glUseProgram(pictureProgram);
+    glBindTexture(GL_TEXTURE_2D, Texture(picture));
+    glViewport(r.x, r.y, r.w, r.h);
+    glUniform1i(patchScale, scale);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    return glGetError() == GL_NO_ERROR;
+}
+#endif
 /* video.c's bottom screen: while set, the window's framebuffer is this one (a KMS buffer on the bottom panel) */
 unsigned int portWindowFramebufferOverride;
 static void Target(GlDevice *g, RenderTarget t, GLenum which) {

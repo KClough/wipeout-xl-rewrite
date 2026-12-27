@@ -24,6 +24,8 @@ void PsxStartupDisplay(int enabled); /* keep resident loaders hidden until both 
 /* Frame interpolation (platform/psx/libgpu.c): the ordering tables Swap will draw when its fields have passed (the
    second may be NULL), the first entry of the HUD's in the first, and the drawing environment they go to. While
    the fields pass the display shows them moving from the frame before. */
+void PsxShowNext(DISPENV *next); /* Swap: the frame shown next, before the one after it is drawn */
+void PsxFrameQueued(void);       /* Swap: ... which is drawn now */
 void PsxUpcomingTables(u_long *table, u_long *second, u_long *hudFirst, DRAWENV *env);
 
 /* The HUD's place in the ordering tables Swap draws next: the last entry of the first and the start of

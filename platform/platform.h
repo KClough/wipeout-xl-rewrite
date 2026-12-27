@@ -69,6 +69,14 @@ uint64_t PsxScanlines(void);  /* since power-on */
 
 /* libgpu.c */
 void PsxShowDisplay(void);
+int PsxFieldShown(void);     /* libgpu.c: the field may pass without a picture (a race at the console's rate) */
+int PsxPicturePerField(void); /* libetc.c: pictures between frames only at the fields */
+int PsxRaceShown(void);      /* libgpu.c: the tables drawn are a race's (dual-screen builds) */
+double PsxFieldsLate(void);  /* libetc.c: how many fields the game is behind the clock */
+#ifdef PORT_DUAL_SCREEN
+void PortBottomCommit(void); /* video.c: the bottom screen's waiting picture onto its panel */
+int64_t PortPanelPhase(int64_t *period); /* video.c: ns since the top panel's last refresh began; -1: not known */
+#endif
 /* Frame interpolation (libgpu.c): whether the display draws pictures between the game's frames (the settings, not
    in tests or a linked game); whether there is a frame to move towards now; one such picture, drawn and shown. */
 int PsxInterpolationOn(void);

@@ -492,6 +492,9 @@ static int ClampY(int y)
 /* The drawing environment's packet as SetDrawEnv builds it: area, offset,
    mode, texture window, mask, then the background (a fill when the area is
    aligned to 64 pixels, else a rectangle). */
+static int FrameAlreadyShown(void);
+static struct { int left, top, width, height; } keptArea; /* the area whose picture stays (FrameAlreadyShown) */
+
 DRAWENV *PutDrawEnv(DRAWENV *env)
 {
     uint32_t words[6], background[3];
@@ -505,7 +508,8 @@ DRAWENV *PutDrawEnv(DRAWENV *env)
     words[4] = TextureWindowWord(&env->tw);
     words[5] = 0xE6000000u;
     Submit(words, 6);
-    if (env->isbg) {
+    if (env->isbg && !(FrameAlreadyShown() && x == keptArea.left && y == keptArea.top && w == keptArea.width &&
+                       h == keptArea.height)) {
         if ((x & 0x3F) || (w & 0x3F)) {
             background[0] = 0x60000000u | (uint32_t)env->b0 << 16 | (uint32_t)env->g0 << 8 | env->r0;
             background[1] = (uint32_t)(uint16_t)(y - env->ofs[1]) << 16 | (uint16_t)(x - env->ofs[0]);
@@ -758,6 +762,89 @@ static void ShowSplit(int x, int y)
     lastShown = now;
 }
 
+/* The console's rate (30 pictures a second) on a slow GPU, races only. Showing the last frame at each of the two
+   fields sent it to the GPU after the next frame's drawing and twice, so a frame that took the GPU more than one field
+   was seen late although there were two for it. Instead the game's Swap shows the finished frame before it draws the
+   next (PsxShowNext), hands that drawing to the GPU at once (PsxFrameQueued), and the fields between leave the picture
+   alone (PsxFieldShown). */
+static struct { int valid, x, y, w, h; } swapShown;
+#ifdef PORT_DUAL_SCREEN
+static int raceTables[2]; /* (below) */
+#endif
+
+static int ShowsAtSwap(void)
+{
+#ifdef PORT_DUAL_SCREEN
+    static int on = -1;
+
+    if (on < 0) {
+        const char *value = SDL_getenv("WIPEOUT_SHOW_AT_SWAP");
+        on = value ? SDL_atoi(value) != 0 : 1;
+    }
+    return on && raceTables[1] && portSettings.frameRate == FRAME_RATE_CONSOLE && !portConfig.hidden &&
+           !portConfig.fixedStep && !holdPicture && state.displayEnabled && !portSettings.recordFrames &&
+           PortLinkRole() == LINK_NONE && !PortTracing();
+#else
+    return 0;
+#endif
+}
+
+int PsxRaceShown(void)
+{
+#ifdef PORT_DUAL_SCREEN
+    return raceTables[1] && PortLinkRole() == LINK_NONE && !portConfig.fixedStep && !PortTracing();
+#else
+    return 0;
+#endif
+}
+
+void PsxShowNext(DISPENV *next)
+{
+    static int left;
+
+    if (!ShowsAtSwap()) {
+        swapShown.valid = 0;
+        return;
+    }
+    PutDispEnv(next);
+    swapShown.valid = 1;
+    swapShown.x = state.displayX;
+    swapShown.y = state.displayY;
+    swapShown.w = state.displayW;
+    swapShown.h = state.displayH;
+    if (PsxFieldsLate() > 1.0 && left < 2) {
+        left++; /* behind the clock: the game's speed comes first, but the picture never stands still for long */
+        GpuDisplayTouched(state.displayX, state.displayY, state.displayW, state.displayH);
+        return;
+    }
+    left = 0;
+    GpuDisplayTouched(state.displayX, state.displayY, state.displayW, state.displayH);
+    GpuPresent(state.displayX, state.displayY, state.displayW, ShownLines(state.displayH));
+    GpuDisplayTouched(state.displayX, state.displayY, state.displayW, state.displayH);
+}
+
+void PsxFrameQueued(void)
+{
+    if (swapShown.valid) {
+        GpuFlush();
+        GpuKick();
+    }
+}
+
+/* Whether the field may pass without a picture: the one it would show is on the screen already. */
+int PsxFieldShown(void)
+{
+    if (!swapShown.valid || !ShowsAtSwap() || state.displayX != swapShown.x || state.displayY != swapShown.y ||
+        state.displayW != swapShown.w || state.displayH != swapShown.h || GpuDisplayTouched(-1, 0, 0, 0)) {
+        swapShown.valid = 0;
+        return 0;
+    }
+    GpuFlush();
+    GpuKick();
+    PortBottomCommit();
+    return 1;
+}
+
 void PsxShowDisplay(void)
 {
     if (!PsxBeginPresentation()) return;
@@ -867,6 +954,9 @@ int LoadImage(RECT *rect, u_long *p)
 /* The drawn picture at (x, y) into video memory, where the game's video screens read it (Video). */
 void PortReadPicture(int x, int y, int w, int h)
 {
+#ifdef PORT_GLES
+    if (!PortTracing() && !portSettings.recordFrames && GpuPictureToTexture(x, y, w, h)) return;
+#endif
     GpuReadBack(x, y, w, h);
 }
 
@@ -1664,6 +1754,12 @@ static void EndTableCycle(u_long *head)
 {
     u_long *slow = head, *fast = head, *tail;
 
+    /* (nearly always there is none: then its end is found in as many steps as it has places) */
+    if (head) {
+        int left = 60000;
+        for (tail = head; tail && left; left--) tail = NodeAfter(tail);
+        if (!tail) return;
+    }
     while (fast && (fast = NodeAfter(fast)) != NULL) {
         slow = NodeAfter(slow);
         fast = NodeAfter(fast);
@@ -2227,8 +2323,42 @@ static int TableDraws(u_long *table)
     return 0;
 }
 
+static unsigned upcomingFrame; /* PsxUpcomingTables' calls (TableList) */
+static int betweenDrawn;  /* a picture of the upcoming tables was drawn (DrawInterpolated) */
+static int frameKept;     /* the frame's first table was left out (DrawOTag): its second is too */
+
+/* With pictures between the frames, a race's frame itself is never seen: when the game draws it, the last picture of
+   its tables (where the frame is at its field, within a millisecond or so) was just shown from the same area, and
+   the next picture shown is drawn from the next tables. Leaving that drawing out saves a third of the GPU's and of
+   the packets' work at 60 pictures a second. The last picture stays in the area for what shows it after all (a
+   pause) or reads it (the video screens). */
+static int FrameAlreadyShown(void)
+{
+#ifdef PORT_DUAL_SCREEN
+    static int on = -1;
+
+    if (on < 0) {
+        const char *value = SDL_getenv("WIPEOUT_DRAW_ONCE");
+        on = value ? SDL_atoi(value) != 0 : 1;
+    }
+    if (!on || !upcoming.table || !betweenDrawn || !raceTables[1] || holdPicture || upcoming.table == loadingTable ||
+        portSettings.recordFrames || PortLinkRole() != LINK_NONE || PortTracing() || !PsxInterpolationOn()) {
+        return 0;
+    }
+    keptArea.left = upcoming.left;
+    keptArea.top = upcoming.top;
+    keptArea.width = upcoming.width;
+    keptArea.height = upcoming.height;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 void PsxUpcomingTables(u_long *table, u_long *second, u_long *hudFirst, DRAWENV *env)
 {
+    betweenDrawn = 0;
+    upcomingFrame++;
     menuPicture.valid = 0;
     EndTableCycle(table);
     EndTableCycle(second);
@@ -2313,11 +2443,54 @@ int PsxCanInterpolate(void)
            !holdPicture && PsxInterpolationOn();
 }
 
+/* The packets of the upcoming tables in order, found once for the pictures between the frames (the links of thousands
+   of empty places are followed for them: a tenth of a picture's time on a handheld's processor). */
+typedef struct TableList {
+    u_long *table;
+    unsigned frame;
+    struct { u_long *node; int inHud; } *packets;
+    int count, capacity;
+} TableList;
+static TableList tableLists[2];
+
+static TableList *ListTable(u_long *p, int inHud)
+{
+    TableList *list = &tableLists[p == upcoming.second];
+    u_long *node;
+
+    if (list->table == p && list->frame == upcomingFrame) {
+        return list;
+    }
+    list->table = p;
+    list->frame = upcomingFrame;
+    list->count = 0;
+    EndTableCycle(p);
+    for (node = PacketFromNoting(p, &inHud); node; node = PacketFromNoting(NodeAfter(node), &inHud)) {
+        if (list->count == list->capacity) {
+            list->capacity = list->capacity ? list->capacity * 2 : 8192;
+            list->packets = SDL_realloc(list->packets, (size_t)list->capacity * sizeof(*list->packets));
+        }
+        list->packets[list->count].node = node;
+        list->packets[list->count++].inHud = inHud;
+    }
+    return list;
+}
+
 static void DrawTableAgain(u_long *p)
 {
-    u_long *node;
-    int inHud = p == hudTable;
+    int inHud = p == hudTable, i;
 
+    if (PortLinkRole() == LINK_NONE && !PortScreenMargin()) {
+        TableList *list = ListTable(p, inHud);
+
+        WalkTable(p, 0);
+        for (i = 0; i < list->count; i++) {
+            SubmitNode(list->packets[i].node, list->packets[i].inHud);
+        }
+        ReleaseShadows();
+        return;
+    }
+    u_long *node;
     EndTableCycle(p);
     WalkTable(p, 0);
     if (PortLinkSplit()) {
@@ -2338,6 +2511,10 @@ void PsxDrawInterpolated(void)
 {
     uint64_t now = SDL_GetTicksNS();
 
+    if (PsxPicturePerField()) {
+        PsxDrawInterpolatedAt((float)(PsxFieldCount() - frameDrawnField) / 2.0f);
+        return;
+    }
     PsxDrawInterpolatedAt(frameDrawnTicks ? (float)(now - frameDrawnTicks) / (float)frameTicks : 1.0f);
 }
 
@@ -2396,6 +2573,7 @@ static void DrawInterpolated(float along)
     menuPicture.textures = HdTexEpoch();
     menuPicture.settings = portSettings;
     interpolating = 0;
+    betweenDrawn = 1;
     GpuInterpolating(0);
 }
 
@@ -2460,9 +2638,11 @@ void DrawOTag(u_long *p)
 {
     u_long *node;
     int tracing = PortTracing() && pendingCount < PENDING_TABLES, inHud = p == hudTable;
+    int kept = p == upcoming.table ? FrameAlreadyShown() : frameKept && p == drawnFrame.second;
 
+    frameKept = kept;
     menuPicture.valid = 0;
-    EndTableCycle(p);
+    if (!kept) EndTableCycle(p); /* (not walked) */
     WalkTable(p, 1);
     tablesDrawn++;
     if (p == upcoming.table) {
@@ -2501,6 +2681,11 @@ void DrawOTag(u_long *p)
            so a presentation of the previous picture cannot consume its wide flag. */
         GpuWideLoadScreen();
         loadingTable = NULL;
+    }
+    if (kept) {
+        GpuPictureKept();
+        GteFrameDrawn();
+        return;
     }
     FrameCapTable(state.offsetX, state.offsetY, state.areaLeft, state.areaTop, state.areaRight - state.areaLeft + 1,
                   state.areaBottom - state.areaTop + 1);

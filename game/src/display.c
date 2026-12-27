@@ -212,6 +212,7 @@ void Swap(void)
     draw = doubleBuffer[nextScreen].draw;
     primsDrawn = 0;
     CurrentScreen = nextScreen;
+    PsxShowNext(doubleBuffer[CurrentScreen].disp); /* Port */
     PutDrawEnv(draw);
     PutDispEnv(doubleBuffer[CurrentScreen].disp);
     PsxHudTables(OT[(CurrentScreen + 1) & 1], OT2[(CurrentScreen + 1) & 1] + 0x63F); /* Port: the HUD of a split window */
@@ -219,6 +220,7 @@ void Swap(void)
     if (activateOT2 != 0) {
         DrawOTag(OT2[(CurrentScreen + 1) & 1] + 0x63F);
     }
+    PsxFrameQueued(); /* Port */
     nextPrim.ptr = primBuffers[CurrentScreen];
     SfxDoSfx();
     PortTraceBoundary(TRACE_SWAP); /* Port: end of a game-loop iteration, for the lockstep tests */

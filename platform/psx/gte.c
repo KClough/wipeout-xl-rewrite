@@ -237,7 +237,17 @@ static uint32_t Divide(uint32_t h, uint32_t sz3)
    rather than a projection finds nothing, or only a projection made far from
    the primitive's others, and is drawn as given. */
 
+#ifdef PORT_DUAL_SCREEN
+/* the handheld's processor: a frame has some 12000 projections at 6000 positions at most, and tables of megabytes
+   read at random were most of what finding them cost (cache misses) */
+#define PRECISE_SLOTS 32768
+#define PAST_SLOTS 32768
+#define PAST_PROBES 128
+#else
 #define PRECISE_SLOTS 262144  /* hash of screen positions */
+#define PAST_SLOTS 262144
+#define PAST_PROBES 32
+#endif
 #define PRECISE_RECORDS 131072 /* projections of one frame */
 #define PRECISE_CANDIDATES 16 /* projections considered per vertex */
 #define PRECISE_SPREAD 1024   /* projections apart that still make one primitive */
@@ -361,7 +371,6 @@ static int32_t HandleRecord(uint32_t handle);
 static uint64_t pendingKey[3];
 static int keepPast;
 
-#define PAST_SLOTS 262144
 typedef struct PastEntry {
     uint64_t key;      /* 0: empty */
     uint32_t frame;    /* the past frame it belongs to */
@@ -414,7 +423,7 @@ static PastEntry *PastSlot(uint64_t key, int create)
 {
     uint32_t slot = (uint32_t)(key ^ (key >> 32)) & (PAST_SLOTS - 1), probe;
 
-    for (probe = 0; probe < 32; probe++) {
+    for (probe = 0; probe < PAST_PROBES; probe++) {
         PastEntry *entry = &past[(slot + probe) & (PAST_SLOTS - 1)];
 
         if (entry->frame != pastFrame || !entry->key) {

@@ -95,6 +95,11 @@ void RgTexSubImage3D(int kind, int level, int x, int y, int layer, int width, in
 void RgCopyTexSubImage2D(int kind, int level, int x, int y, int fromX, int fromY, int width,
                          int height);
 void RgGenerateMipmap(int kind);
+#ifdef PORT_GLES
+int RgPatchTexture(RgHandle image, const RenderRect *rects, int count, const uint16_t *pixels, int rowTexels);
+void RgKick(void);
+int RgPictureToTexture(RgHandle image, RgHandle picture, int x, int y, int w, int h, int scale);
+#endif
 void RgGenFramebuffers(int count, RgHandle *out);
 void RgDeleteFramebuffers(int count, const RgHandle *targets);
 void RgBindFramebuffer(int kind, RgHandle target);
