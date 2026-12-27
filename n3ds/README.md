@@ -14,8 +14,11 @@ New 3DS XL, Valparaiso: median 29.8 per second, heavy moments down to about 24).
 
 ## Download
 
-`wipeoutxl.3dsx` is on the [Releases page](https://github.com/KClough/wipeout-xl-rewrite/releases). There is nothing to
-build: go on with [Running it](#running-it).
+The [Releases page](https://github.com/KClough/wipeout-xl-rewrite/releases) has two versions of the same game; pick one.
+There is nothing to build: go on with [Running it](#running-it).
+
+- `wipeoutxl.cia` puts it on the HOME menu (from v0.1.1): install it with FBI.
+- `wipeoutxl.3dsx` starts from the Homebrew Launcher.
 
 ## Building
 
@@ -25,7 +28,8 @@ With [Docker](https://www.docker.com) on Windows, Linux or macOS, in the root of
 docker run --rm -v "${PWD}:/src" -w /src devkitpro/devkitarm:20260610 make -f Makefile.3ds -j8
 ```
 
-This is the image the releases are built in, and it writes `wipeoutxl.3dsx`.
+This is the image the releases are built in, and it writes `wipeoutxl.3dsx`. `n3ds/cia/build.sh` then makes
+`wipeoutxl.cia`; it needs `makerom` from [Project_CTR](https://github.com/3DSGuy/Project_CTR).
 
 Or with devkitPro's `3ds-dev` packages installed (devkitARM, libctru, citro3d, picasso and the 3DS tools):
 
@@ -36,9 +40,9 @@ make -f Makefile.3ds -j8
 
 ## Running it
 
-Put these in `/3ds/wipeoutxl/` on the SD card, then start it from the Homebrew Launcher:
+Put these in `/3ds/wipeoutxl/` on the SD card, then start it from the HOME menu (CIA) or the Homebrew Launcher (`.3dsx`):
 
-- `wipeoutxl.3dsx`
+- `wipeoutxl.3dsx`, unless you installed the CIA
 - `Wipeout XL (USA).cue`, with exactly that name, and the BIN file or files it refers to
 
 Saves go to `/3ds/wipeoutxl/save/`.
@@ -65,4 +69,5 @@ An empty file named `hudtop` in the same folder keeps the race display on the to
 
 ## License
 
-The code written for the 3DS port is under the [MIT license](LICENSE). The rewrite it is built on has no license.
+The code written for the 3DS port is under the [MIT license](LICENSE). That does not cover the HOME menu banner and icon in
+`cia/`, which use the game's logo, a ship model and a menu sound. The rewrite it is built on has no license.

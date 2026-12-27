@@ -13,5 +13,7 @@ platform/android/local.properties
 
 # Nintendo 3DS build (Makefile.3ds)
 /wipeoutxl.3dsx
+/wipeoutxl.cia
+/wipeoutxl.*.sha256
 /wipeoutxl.elf
 /wipeoutxl.smdh
