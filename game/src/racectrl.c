@@ -404,6 +404,9 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
                     return;
                 }
             }
+#ifdef PORT_DUAL_SCREEN
+            int hudRacing=shipIndex[ownShip].attr&RACING; /* Port: (the HUD's update ends the race, below) */
+#endif
             if(scoreTabData.nameEntryActive!=1 && !raceEndTimer) {
                 UpdateRaceHud(shipIndex,&speedoHud,pauseState.selection,gameData,&scoreTabData);
                 if(shipIndex[ownShip].update==UpdatePlayerShip || shipIndex[ownShip].update==UpdateRescueDroid || (shipIndex[ownShip].update==UpdateDroneShip && shipIndex[ownShip].autopilotCount>0)) {
@@ -411,7 +414,13 @@ void race(ConfigData *gameData, int attractMode, int idleLimit)
                 }
             }
             if(gameData->weaponsOn || raceType==RACE_TIME_TRIAL || raceType==RACE_CHALLENGE) {
+#ifdef PORT_DUAL_SCREEN
+                /* Port: the race's last HUD stays on the bottom screen under the results: with its weapon too */
+                extern int PortHudBottom(void);
+                if(((shipIndex[ownShip].attr&RACING) || (hudRacing && PortHudBottom())) && ownShip<12) {
+#else
                 if((shipIndex[ownShip].attr&RACING) && ownShip<12) {
+#endif
                     DrawWeaponIcons(weaponIcons,weaponIconTextureTable,&shipIndex[ownShip]);AddPrim(OT[CurrentScreen],&weaponIconPrims[CurrentScreen]);
                 }
             }

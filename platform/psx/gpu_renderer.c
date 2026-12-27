@@ -101,7 +101,10 @@ static int hudLayer;         /* the batch is the HUD's (drawn into hudFramebuffe
 static int hudClearPending;  /* new race tables: their first HUD packet clears the HUD's area first */
 static struct {
     int x, y, w, h, valid;
+    unsigned tables;         /* hudTables when it was drawn */
 } hudAreas[2];               /* the areas the HUD was drawn for (the two draw buffers) */
+static unsigned hudTables;   /* the frames' tables so far */
+static int hudEvery = 1;     /* the HUD is drawn for every n-th of them (GpuHudNewTables) */
 static int hudNext;
 static int hudLast; /* the area the HUD was last drawn for */
 static uint32_t bottomWanted, bottomShown = 0xFFFFFFFFu; /* PortBottomColour's, 0: none */
@@ -270,6 +273,8 @@ void GpuHudNewTables(int race)
     static int count;
     const char *e = SDL_getenv("WIPEOUT_BOTTOM_EVERY");
     int every = e ? SDL_max(SDL_atoi(e), 1) : portSettings.frameRate == FRAME_RATE_CONSOLE ? 1 : 2;
+    hudEvery = every;
+    hudTables++;
     hudTablesDrawn = hudQueuedSinceTables = 0;
     if (race && every > 1 && count++ % every) {
         hudTablesDrawn = 1; /* (these tables' HUD not drawn: the bottom keeps the last one) */
@@ -321,6 +326,7 @@ static void ClearHud(void)
     }
     hudAreas[i].x = areaX, hudAreas[i].y = areaY, hudAreas[i].w = areaW, hudAreas[i].h = areaH;
     hudAreas[i].valid = 1;
+    hudAreas[i].tables = hudTables;
     hudLast = i;
     if (hudQueue.rangeCount) SubmitRanges(); /* (the last tables' HUD first, then this one's area cleared) */
     hudClearArea[0] = areaX, hudClearArea[1] = areaY, hudClearArea[2] = areaW, hudClearArea[3] = areaH;
@@ -368,6 +374,10 @@ static void PresentBottom(int x, int y, int w, int h)
     }
     if (i == 2 && (hudAreas[0].valid || hudAreas[1].valid)) {
         /* (a race's picture whose HUD was not drawn, WIPEOUT_BOTTOM_EVERY: the last HUD drawn) */
+        i = hudLast;
+        x = hudAreas[i].x, y = hudAreas[i].y;
+    } else if (i < 2 && i != hudLast && hudTables - hudAreas[hudLast].tables > (unsigned)hudEvery) {
+        /* the game draws no HUD any more (a race's results): the last one stays, not in turn with the one before it */
         i = hudLast;
         x = hudAreas[i].x, y = hudAreas[i].y;
     }
