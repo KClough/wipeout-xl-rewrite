@@ -114,6 +114,20 @@ static void Set(const char *key, const char *value)
     }
 }
 
+#ifdef PORT_DUAL_SCREEN
+/* What the handheld's GPU draws in time (the options' FAVOR RESOLUTION, below), in place of the computers' defaults:
+   as many pictures as possible, as large as the window, of the whole track. */
+static void HandheldSettings(void)
+{
+    portSettings.frameRate = FRAME_RATE_CONSOLE;
+    portSettings.renderScale = 2;
+    portSettings.farView = 0;
+    portSettings.consoleDepth = 1;
+    portSettings.touchControls = 2; /* off: the bottom screen's touch is video.c's own */
+    portSettings.noUpdateCheck = 1;
+}
+#endif
+
 void PortSettingsLoad(void)
 {
     char *base = SDL_GetPrefPath("Psygnosis", "WipeoutXL");
@@ -128,6 +142,9 @@ void PortSettingsLoad(void)
     }
 #ifdef PORT_MOBILE
     portSettings.widescreen = 1; /* a phone or tablet: its wide screen filled (until the player says otherwise) */
+#endif
+#ifdef PORT_DUAL_SCREEN
+    if (!portConfig.hidden) HandheldSettings();
 #endif
     /* the tests' hidden runs keep the defaults: a player's file must not change them */
     if (path[0] && !portConfig.hidden && (text = SDL_LoadFile(path, NULL))) {
@@ -155,6 +172,10 @@ void PortSettingsLoad(void)
             Set(line, value);
         }
         SDL_free(text);
+#ifdef PORT_DUAL_SCREEN
+        /* a file from before these defaults, with the computers': there was no menu for them */
+        if (portSettings.frameRate == FRAME_RATE_UNCAPPED || portSettings.frameRate == FRAME_RATE_CAPPED) HandheldSettings();
+#endif
     }
     /* the environment overrides the file for this run */
     if ((value = SDL_getenv("WIPEOUT_SKIP_INTRO"))) {
@@ -278,3 +299,20 @@ int PortSettingsSave(void)
     fclose(file);
     return 1;
 }
+
+#ifdef PORT_DUAL_SCREEN
+/* The options menu's frame rate on the handheld with two screens: 30 is the console's rate at twice its resolution,
+   60 has pictures between the game's frames at the console's resolution (what the device's GPU draws in time). The
+   picture's scale changes with the next picture (gpu_renderer.c, AfterPicture), the rate at once. */
+int PortFrameRateIs60(void)
+{
+    return portSettings.frameRate != FRAME_RATE_CONSOLE;
+}
+
+void PortFrameRateSet60(int on)
+{
+    portSettings.frameRate = on ? FRAME_RATE_VSYNC : FRAME_RATE_CONSOLE;
+    portSettings.renderScale = on ? 1 : 2;
+    PortSettingsSave();
+}
+#endif

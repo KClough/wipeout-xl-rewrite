@@ -114,6 +114,14 @@ extern s32 passwordErrorTimer;
 extern FontGlyph fontGlyphs8[];
 /* Port: glyphWidth is part of fontGlyphs16; the uses read it directly. */
 #include "hud.h"
+#ifdef PORT_DUAL_SCREEN
+#define OPTION_FAVOR 7 /* Port: the options' line for performance (60 pictures a second) or resolution */
+int PortFrameRateIs60(void); /* platform/settings.c */
+void PortFrameRateSet60(int on);
+#define OPTIONS_PITCH 11 /* (eight lines in the frame) */
+#else
+#define OPTIONS_PITCH 12
+#endif
 extern FontGlyph fontGlyphs16[];
 extern s32 ownShip;
 extern u_short keyDefineThrustPad[2];
@@ -664,6 +672,10 @@ int MenuControl(ConfigData *gameData, void *menuTexture, int *state, int raceMem
                         if (gameData->shipClass == 2) savedTrackSelection = menu[MENU_RAPIER_TRACK].selection;
                         if (gameData->shipClass == 3) savedTrackSelection = menu[MENU_PHANTOM_TRACK].selection;
                         savedMainSelection = menu[MENU_MAIN].selection;
+#ifdef PORT_DUAL_SCREEN
+                    } else if (currMenu == MENU_OPTIONS && menu[MENU_OPTIONS].selection == OPTION_FAVOR && prevMenu != MENU_DIGITAL_PAD && prevMenu != MENU_NEGCON_BUTTONS && prevMenu != MENU_ENTER_PASSWORD && prevMenu != MENU_LOAD_SAVE && prevMenu != MENU_ARCADE_SCORES && prevMenu != MENU_TIME_TRIAL_SCORES) {
+                        PortFrameRateSet60(!PortFrameRateIs60()); /* Port: at once, and kept (platform/settings.c) */
+#endif
                     } else if (menu[currMenu].numOptions && prevMenu != MENU_DIGITAL_PAD && prevMenu != MENU_NEGCON_BUTTONS && prevMenu != MENU_ENTER_PASSWORD && prevMenu != MENU_LOAD_SAVE && prevMenu != MENU_ARCADE_SCORES && prevMenu != MENU_TIME_TRIAL_SCORES) {
                         CopyGameData(gameData, &work.selection, 1, (KeyConfig *)&savedKeyConfig, &work.cardState);
                         PortLinkMenuSelected(currMenu); /* Port */
@@ -4724,6 +4736,20 @@ void DisplayTexture(Texture *texture, s32 left, s32 top, POLY_FT4 *polys)
                   (short)(menuLayout[currMenu].box[index].x1 - menuLayout[currMenu].box[index].x0 - 1), \
                   (short)(menuLayout[currMenu].box[index].y1 - menuLayout[currMenu].box[index].y0 - 1), line)
 
+#ifdef PORT_DUAL_SCREEN
+/* Port: the eighth line of the options: 30 pictures a second at twice the console's resolution, or 60 at the
+   console's (platform/settings.c). */
+static void FavorOption(void)
+{
+    int is60 = PortFrameRateIs60();
+
+    strcpy(menu[MENU_OPTIONS].options[OPTION_FAVOR].text[0].text, is60 ? "FAVOR  PERFORMANCE" : "FAVOR  RESOLUTION");
+    if (menu[MENU_OPTIONS].selection == OPTION_FAVOR) {
+        Print((u_char *)(is60 ? "60 PICTURES A SECOND" : "30 PICTURES A SECOND, TWICE THE RESOLUTION"), 30, 182, 8);
+    }
+}
+#endif
+
 void ShowMenu(ConfigData *gameData, MenuBars *polys, MenuSelection *selection)
 {
     ClassOrder classOrder;
@@ -4733,6 +4759,9 @@ void ShowMenu(ConfigData *gameData, MenuBars *polys, MenuSelection *selection)
     classOrder=classOrderTable[0];
     raceOrder=raceOrderTable[0];
     blocked=0;
+#ifdef PORT_DUAL_SCREEN
+    if(currMenu==MENU_OPTIONS) FavorOption(); /* (before the lines are drawn) */
+#endif
     for(i=0;i<menu[currMenu].numOptions;i++) {
         for(j=0;j<menu[currMenu].options[i].numText;j++) {
             if(currMenu==MENU_MAIN) {
@@ -4745,8 +4774,8 @@ void ShowMenu(ConfigData *gameData, MenuBars *polys, MenuSelection *selection)
                     else CentreText2(options[i].text[j].text,68,menu[MENU_RACING_CLASS].options[0].y+row*10,8,1);
                 } else if(currMenu==MENU_OPTIONS) {
                     MenuOption *options=menu[MENU_OPTIONS].options;
-                    if(i==menu[MENU_OPTIONS].selection) CentreText(options[i].text[j].text,68,menu[MENU_OPTIONS].options[0].y+i*12,8,0);
-                    else CentreText(options[i].text[j].text,68,menu[MENU_OPTIONS].options[0].y+i*12,8,1);
+                    if(i==menu[MENU_OPTIONS].selection) CentreText(options[i].text[j].text,68,menu[MENU_OPTIONS].options[0].y+i*OPTIONS_PITCH,8,0);
+                    else CentreText(options[i].text[j].text,68,menu[MENU_OPTIONS].options[0].y+i*OPTIONS_PITCH,8,1);
                 } else {
                     if(i==menu[currMenu].selection) AddText(menu[currMenu].options[i].text[j].text,menu[currMenu].options[0].x,menu[currMenu].options[0].y+i*10,8,0);
                     else AddText(menu[currMenu].options[i].text[j].text,menu[currMenu].options[0].x,menu[currMenu].options[0].y+i*10,8,1);
@@ -4806,6 +4835,8 @@ void ShowMenu(ConfigData *gameData, MenuBars *polys, MenuSelection *selection)
     if(currMenu==MENU_AUDIO || currMenu==MENU_DIGITAL_PAD || currMenu==MENU_GAME_CONFIG || currMenu==MENU_ENTER_PASSWORD || currMenu==MENU_NEGCON_TWIST || currMenu==MENU_NEGCON_BUTTONS) DoButton(30,198,1,JAPAN_STR(msgAccept, msgAcceptJapan));
     if(currMenu!=MENU_MAIN) DoButton(278,198,3,JAPAN_STR(msgBack, msgBackJapan));
     if(currMenu==MENU_RACING_CLASS) ClassSelect(gameData,selection);
+#ifdef PORT_DUAL_SCREEN
+#endif
     if(currMenu==MENU_RACE_TYPE) {
         switch(menu[MENU_RACE_TYPE].selection) {
         case 0: Print(JAPAN_STR(msgOnePlayerSingleRaceAgainst, msgOnePlayerSingleRaceAgainstJapan),30,182,8);Print(msgGridOfCompetitors,30,189,8);break;
@@ -4909,7 +4940,7 @@ void ShowMenu(ConfigData *gameData, MenuBars *polys, MenuSelection *selection)
         if(GetMenuKey(MENU_KEY_DOWN)) {
             short oldSelection=menu[currMenu].selection;
             menu[currMenu].selection++;
-            if(!menu[currMenu].options[menu[currMenu].selection].enabled) {
+            if(menu[currMenu].selection<menu[currMenu].numOptions && !menu[currMenu].options[menu[currMenu].selection].enabled) { /* Port: (not past the last) */
                 menu[currMenu].selection=oldSelection;
                 blocked=1;
             }
@@ -5294,6 +5325,12 @@ void InitMenus(void)
     menu[MENU_OPTIONS].id = 0;
     menu[MENU_OPTIONS].flags = 0;
     menu[MENU_OPTIONS].numOptions = 7;
+#ifdef PORT_DUAL_SCREEN
+    menu[MENU_OPTIONS].options[OPTION_FAVOR] = menu[MENU_OPTIONS].options[6];
+    menu[MENU_OPTIONS].options[OPTION_FAVOR].nextMenu = MENU_OPTIONS;
+    menu[MENU_OPTIONS].options[0].y = 86;
+    menu[MENU_OPTIONS].numOptions = OPTION_FAVOR + 1;
+#endif
     menu[MENU_OPTIONS].prevMenu = MENU_MAIN;
     menu[MENU_OPTIONS].selection = 0;
     menu[MENU_OPTIONS].mode = 0;
