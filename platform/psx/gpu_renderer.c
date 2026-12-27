@@ -104,7 +104,8 @@ static struct {
 } hudAreas[2];               /* the areas the HUD was drawn for (the two draw buffers) */
 static int hudNext;
 static int hudLast; /* the area the HUD was last drawn for */
-static uint32_t bottomWanted, bottomShown = 0xFFFFFFFFu; /* PortBottomColour's for the frame being built */
+static uint32_t bottomWanted, bottomShown = 0xFFFFFFFFu; /* PortBottomColour's, 0: none */
+static int bottomWantedFor;  /* ... for so many more pictures */
 static int titleSeen;        /* until the title screen the bottom stays black */
 static int bottomStale = 1;  /* the bottom screen needs drawing again (a new picture) */
 int PortBottomOpen(int *width, int *height); /* video.c: the bottom window (made current when width given) */
@@ -287,10 +288,12 @@ static uint32_t BottomColour(void)
 }
 
 /* the bottom screen's background when not the HUD's blue: black under the title, the loading screens' blue (main.c,
-   progress.c, menus.c call it each frame) */
+   progress.c, menus.c call it each frame). A frame of the game is shown in more than one picture, two at 60 a second and
+   more after a hiccup: the colour is kept for them, or the title's black took turns with the blue. */
 void PortBottomColour(unsigned int rgba)
 {
     bottomWanted = rgba;
+    bottomWantedFor = 12;
 }
 
 /* the title screen is up (main.c): from now on the bottom screen takes its colours */
@@ -368,7 +371,7 @@ static void PresentBottom(int x, int y, int w, int h)
         i = hudLast;
         x = hudAreas[i].x, y = hudAreas[i].y;
     }
-    bottomWanted = 0;
+    if (i < 2 || --bottomWantedFor <= 0) bottomWanted = 0;
     if (i == 2 && c == bottomShown) return;        /* (the same background) */
     if (i < 2 && !bottomStale) return;              /* (the same HUD) */
     if (!PortBottomOpen(&width, &height)) return;
